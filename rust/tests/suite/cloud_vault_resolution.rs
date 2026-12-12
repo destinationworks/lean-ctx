@@ -327,6 +327,10 @@ fn into_vault(fake: &FakeCloud, vault_id: &str, skip: usize) -> Vec<String> {
 /// second connect. A `ws/vault` without `@<server>` is on the Cloud this
 /// machine is connected to (rc4-56), so link shares it there at once and
 /// never asks for `cloud connect`; status and sync agree.
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 fn link_on_a_connected_machine_shares_into_the_connected_cloud() {
     let fake = fake();
@@ -356,6 +360,10 @@ fn link_on_a_connected_machine_shares_into_the_connected_cloud() {
 /// first binding (yves/cloud), so the link cannot move it: status says so,
 /// sync and the next connect refuse plainly, and nothing goes into
 /// yves/cloud any more.
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 fn link_after_connect_never_keeps_syncing_the_old_vault() {
     let fake = fake();
@@ -407,6 +415,10 @@ fn link_after_connect_never_keeps_syncing_the_old_vault() {
 /// (yves/cloud) and a newer link file (yves/leanctx-cloud, from a pulled
 /// commit). Status flags it, plain and `--json`; sync resolves the linked
 /// vault and never touches the old one.
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 fn a_stale_resolution_is_flagged_and_sync_resolves_the_linked_vault() {
     let fake = fake();
@@ -460,6 +472,10 @@ fn a_stale_resolution_is_flagged_and_sync_resolves_the_linked_vault() {
 /// pounce still has the random `.lean-ctx-id` an earlier `cloud link` wrote
 /// and a record under that identity. While pounce's old link file names
 /// another vault, its connect says so instead of splitting the repository.
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 fn two_linked_checkouts_of_one_origin_resolve_to_one_vault() {
     let fake = fake();
@@ -533,6 +549,10 @@ fn two_linked_checkouts_of_one_origin_resolve_to_one_vault() {
 /// sync). Status shows the mismatch, and every write refuses with
 /// `vault_mismatch` instead of going into the vault the checkout left: a
 /// task claim, a doc import and a bus message.
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 fn writes_after_a_pulled_link_change_never_reach_the_old_vault() {
     let fake = fake_2x(false);
@@ -583,6 +603,10 @@ fn writes_after_a_pulled_link_change_never_reach_the_old_vault() {
 /// Mac's Instance resolved it first) while pounce, without a link file,
 /// syncs it with yves/cloud. Connect says so instead of splitting it
 /// silently.
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 fn connect_warns_when_another_instance_bound_the_repository_elsewhere() {
     let fake = fake_2x(true);
@@ -630,6 +654,10 @@ fn connect_warns_when_another_instance_bound_the_repository_elsewhere() {
 /// The status the thread writes after its first pass is the evidence: a
 /// pass that planned the old vault leaves a pass time and a row for it
 /// (with whatever error the sync met), whether or not a request got out.
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 fn the_background_sync_never_touches_the_vault_a_pulled_link_left() {
     use lean_ctx_cloud::sync::auto;

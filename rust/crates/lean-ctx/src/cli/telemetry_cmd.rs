@@ -377,6 +377,10 @@ mod tests {
     }
 
     /// Eligible state, and each reason the status line must be able to name.
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     fn status_names_every_reason_sending_is_inactive() {
         // Default-on sends right away; the disclosure is a notice, not a gate.

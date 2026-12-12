@@ -1548,6 +1548,10 @@ mod tests {
     /// live registry instead of a bare unknown-tool error; a name nowhere
     /// near any registered tool must stay suggestion-free.
     /// C8: a shared server never runs ctx_tasks for its clients.
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shared_server_refuses_cloud_tasks() {
         if lean_ctx::test_env::run_in_own_process(
@@ -1672,6 +1676,10 @@ mod tests {
     }
 
     /// With the test preview the Cloud tools are advertised as before.
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     fn cloud_tools_return_with_the_preview() {
         if lean_ctx::test_env::run_in_own_process(

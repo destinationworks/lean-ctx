@@ -194,6 +194,10 @@ fn prepare_is_two_phase_and_preview_does_not_advance_state() {
     assert_eq!(tool_counts(&next), (calls + 1, failures + 1));
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn preview_fails_fast_during_send_then_preserves_concurrent_counts() {
@@ -210,6 +214,10 @@ fn preview_fails_fast_during_send_then_preserves_concurrent_counts() {
     assert!(today_is_unsent());
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn preview_gives_up_on_held_sidecar_lock_and_recovers() {
@@ -324,6 +332,10 @@ fn admit_and_commit() -> bool {
     }
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn same_day_resends_are_spaced_and_carry_cumulative_totals() {
@@ -504,6 +516,10 @@ fn failed_sends_back_off_exponentially() {
     assert_eq!(attempts_today(), 3);
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn a_clock_that_moved_backwards_does_not_stall_sending() {
@@ -521,6 +537,10 @@ fn a_clock_that_moved_backwards_does_not_stall_sending() {
         .expect("commit");
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn periodic_sends_leave_one_attempt_of_the_daily_cap_for_exit() {
@@ -561,6 +581,10 @@ fn periodic_sends_leave_one_attempt_of_the_daily_cap_for_exit() {
     assert!(error.contains("limit reached"), "{error}");
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn an_acknowledged_day_is_resent_every_half_hour_not_later() {
@@ -587,6 +611,10 @@ fn an_acknowledged_day_is_resent_every_half_hour_not_later() {
     assert_eq!(attempts_today(), 6);
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn exit_sends_use_a_short_flat_spacing() {
@@ -611,6 +639,10 @@ fn exit_sends_use_a_short_flat_spacing() {
         .expect("commit");
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn a_closed_day_is_sent_under_its_own_bucket_after_rollover() {
@@ -647,6 +679,10 @@ fn a_closed_day_is_sent_under_its_own_bucket_after_rollover() {
     assert!(!today_is_unsent());
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn many_unsent_closed_days_stay_within_the_batch_and_retention_bounds() {
@@ -688,6 +724,10 @@ fn many_unsent_closed_days_stay_within_the_batch_and_retention_bounds() {
     }
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn legacy_queue_is_migrated_into_today() {
@@ -831,6 +871,10 @@ fn contended_purge_and_rotation_leave_state_and_callbacks_untouched() {
     assert!(called.get());
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn contended_record_and_ack_preserve_counters_and_exact_pending_retry() {
@@ -896,6 +940,10 @@ fn a_busy_ledger_does_not_erase_the_pending_version_upgrade() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn one_shots_are_deduplicated_and_ack_only_included_watermarks() {
@@ -982,6 +1030,10 @@ fn setup_recording_respects_environment_opt_out() {
     assert_eq!(error_count(&preview, ErrorCategory::Internal), None);
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn error_categories_are_typed_durable_and_ack_only_the_pending_snapshot() {
@@ -1032,6 +1084,10 @@ fn error_category_counter_saturates_at_schema_bound() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn autopilot_results_are_durable_and_ack_only_the_pending_snapshot() {
@@ -1051,6 +1107,10 @@ fn autopilot_results_are_durable_and_ack_only_the_pending_snapshot() {
     assert_eq!(autopilot_fallback_counts(&residual), Some((0, 0, 1)));
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn checkout_starts_are_durable_and_ack_only_the_pending_snapshot() {
@@ -1105,6 +1165,10 @@ fn saturated_autopilot_counters_remain_bounded() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn sync_results_are_durable_and_ack_only_the_pending_snapshot() {
@@ -1125,6 +1189,10 @@ fn sync_results_are_durable_and_ack_only_the_pending_snapshot() {
     assert!(today_is_unsent());
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn retry_after_sidecar_ack_crash_does_not_double_subtract_one_shots() {
@@ -1158,6 +1226,10 @@ fn retry_after_sidecar_ack_crash_does_not_double_subtract_one_shots() {
     assert!(today_is_unsent());
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn distinct_pending_instances_with_identical_metrics_are_each_acknowledged() {
@@ -1206,6 +1278,10 @@ fn saturated_sync_counter_remains_cross_field_consistent() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn identity_rotation_requeues_installation_scoped_facts() {
@@ -1231,6 +1307,10 @@ fn identity_rotation_requeues_installation_scoped_facts() {
     assert_eq!(error_count(&replay, ErrorCategory::Internal), None);
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn failed_identity_rotation_does_not_requeue_old_identity_facts() {
@@ -1279,6 +1359,10 @@ fn legacy_pending_batch_is_discarded_after_identity_change() {
     );
 }
 
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[test]
 #[serial_test::serial]
 fn stale_sidecar_discards_sync_but_requeues_setup_after_identity_change() {

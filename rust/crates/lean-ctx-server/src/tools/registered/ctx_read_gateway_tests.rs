@@ -114,6 +114,10 @@ async fn every_read_mode_delivers_admitted_content_only() {
 
 /// Scenario 60: telemetry is optional. With its store broken, a governed read
 /// is still delivered, and still admitted.
+#[cfg_attr(
+    not(feature = "egress-tests"),
+    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_telemetry_never_blocks_or_unmasks_a_read() {
     let fixture = Fixture::new();

@@ -54,6 +54,8 @@ path = "tests/integration.rs"
 # of the same name, so `--features`/`--no-default-features` keep their meaning
 # for `cargo install lean-ctx` and workspace builds.
 [features]
+# Runs the upstream tests of features the air-gapped fork disables (they fail in the air-gapped build).
+egress-tests = []
 default = [
   "tree-sitter",
 ]

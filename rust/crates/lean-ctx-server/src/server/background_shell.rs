@@ -683,6 +683,10 @@ mod tests {
         super::remove_for_test(id);
     }
 
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     #[serial_test::serial]
     fn failed_job_telemetry_is_once_per_execution_even_when_id_is_reused() {
@@ -767,6 +771,10 @@ mod tests {
     /// A failing inline command is classified once, by the call pipeline; the
     /// worker counts only background-owned jobs, and as a failed command, never
     /// as a LeanCTX-internal error.
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     #[serial_test::serial]
     #[cfg_attr(windows, ignore)]

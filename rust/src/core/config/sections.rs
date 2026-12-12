@@ -1374,6 +1374,10 @@ mod ocla_tests {
 mod telemetry_tests {
     use super::*;
 
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     fn telemetry_config_defaults_on_and_send_eligible() {
         let cfg = TelemetryConfig::default();
@@ -1383,6 +1387,10 @@ mod telemetry_tests {
         assert!(cfg.last_heartbeat.is_none());
     }
 
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     fn telemetry_config_serde_roundtrip() {
         let toml_str = r#"
@@ -1400,6 +1408,10 @@ last_heartbeat = "2026-07-30"
         assert_eq!(wrap.telemetry.last_heartbeat.as_deref(), Some("2026-07-30"));
     }
 
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     fn a_retired_notice_key_in_an_existing_config_still_parses() {
         let cfg: TelemetryConfig =
@@ -1407,6 +1419,10 @@ last_heartbeat = "2026-07-30"
         assert!(cfg.send_eligible(None, None));
     }
 
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     fn telemetry_config_missing_section_uses_defaults() {
         let toml_str = "";
@@ -1427,6 +1443,10 @@ last_heartbeat = "2026-07-30"
         assert!(cfg.explicitly_disabled());
     }
 
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[test]
     fn send_honors_the_explicit_and_both_environment_opt_outs() {
         let mut cfg = TelemetryConfig::default();

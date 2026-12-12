@@ -192,6 +192,10 @@ mod tests {
         assert!(!state.join("telemetry_v2_one_shots.json").exists());
     }
 
+    #[cfg_attr(
+        not(feature = "egress-tests"),
+        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
+    )]
     #[cfg(feature = "http-server")]
     #[test]
     #[serial_test::serial]

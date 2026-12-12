@@ -38,6 +38,8 @@ name = "input_check"
 path = "tests/input_check.rs"
 
 [features]
+# Runs the upstream tests of features the air-gapped fork disables (they fail in the air-gapped build).
+egress-tests = []
 # Same default set as the Engine: `cargo test/run -p lean-ctx-server` builds the Engine
 # with the features the composition root uses.
 default = [
