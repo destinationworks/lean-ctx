@@ -83,8 +83,6 @@ path = "src/bin/bench_cross_agent_cache.rs"
 required-features = ["dev-tools"]
 
 [features]
-# Runs the upstream tests of features the air-gapped fork disables (they fail in the air-gapped build).
-egress-tests = []
 enterprise = []
 # Test helpers for the composition root's unit tests (crate lean_ctx_cli in
 # crates/lean-ctx, enabled there as a dev-dependency feature only): the test
