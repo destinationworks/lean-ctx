@@ -15,17 +15,19 @@ Top-level configuration keys
 - `allow_ide_config_dirs` (bool, default `null` — env `LEAN_CTX_ALLOW_IDE_DIRS`) — Allow jailed ctx_* tools to read home-level IDE config dirs (registry-derived; covers all editors). Off by default — exposes other agents' sessions/credentials
 - `allow_paths` (string[], default `[]` — env `LEAN_CTX_ALLOW_PATH`) — Additional paths allowed by PathJail (absolute)
 - `allow_symlink_roots` (string[], default `[]` — env `LEAN_CTX_ALLOW_SYMLINK_ROOTS`) — Trusted roots OUTSIDE $HOME lean-ctx may follow when an agent config is symlinked there (#596). Empty = strict $HOME-only
-- `auto_capture` (bool, default `true`) — Automatic knowledge capture from tool findings
+- `annotation_threshold_pct` (u8, default `5`) — Minimum savings in percent for a savings annotation in a tool response; below it the annotation is left out because it would cost more than it says
+- `auto_capture` (bool, default `false`) — Automatic knowledge capture from tool findings
 - `auto_mode_learning` (bool, default `false` — env `LEAN_CTX_AUTO_MODE_LEARNING`) — No effect (kept so existing configs load): the learned `auto` signals are retired, so `auto` is always the deterministic capability-guard and size/task cascade. Per-path bounce memory still applies. LEAN_CTX_AUTO_MODE_LEARNING is ignored as well
 - `behavior_nudges` (String, default `auto`) — In-band behavior hints (heavy full/raw reads, search→read→search chains): auto (default, one hint per pattern per session) or off. Detections are always counted for `tools health`.
 - `bm25_max_cache_mb` (u64, default `128` — env `LEAN_CTX_BM25_MAX_CACHE_MB`) — Maximum BM25 cache file size in MB
 - `bm25_max_files` (u64, default `5000`) — Maximum files in the BM25 corpus (the semantic index chunks the same corpus). 0 = unlimited
 - `buddy_enabled` (bool, default `true`) — Enable the experimental local buddy helper. It does not enable a public multi-agent product or MCP surface.
 - `bypass_hints` (enum: on | off | aggressive, default `on` — env `LEAN_CTX_BYPASS_HINTS`) — Bypass-hint mode: when agents use native Read/Grep instead of lean-ctx tools, a hint is appended to the next tool response. on (default), off, aggressive (hint on every call, no cooldown). Override via LEAN_CTX_BYPASS_HINTS
-- `cache_max_tokens` (usize, default `0` — env `LEAN_CTX_CACHE_MAX_TOKENS`) — Token budget for the in-memory ctx_read cache (0 = built-in default 500k). When exceeded, least-valuable entries are evicted immediately via RRF (recency x frequency x size) so reads never block; eviction is not deferred to the staleness TTL
+- `cache_max_tokens` (usize, default `0` — env `LEAN_CTX_CACHE_MAX_TOKENS`) — Token budget for the in-memory ctx_read cache (0 = built-in default 2M). When exceeded, least-valuable entries are evicted immediately via RRF (recency x frequency x size) so reads never block; eviction is not deferred to the staleness TTL
 - `cache_policy` (enum(aggressive|safe|off), default `aggressive` — env `LEAN_CTX_CACHE_POLICY`) — Cache policy for ctx_read: aggressive (13-tok stubs), safe (map on hit), off (always disk)
 - `checkpoint_interval` (u32, default `15`) — Session checkpoint interval in minutes
 - `compression_aggressiveness` (f64, default `null` — env `LEAN_CTX_AGGRESSIVENESS`) — Global compression intensity 0.0 (lossless) – 1.0 (max), mapped onto read modes/entropy/IB. Empty = per-mode defaults
+- `compression_annotation` (enum: quantized | full | none, default `quantized` — env `LEAN_CTX_COMPRESSION_ANNOTATION`) — Style of the savings annotation: quantized (default) rounds to 10 % steps, full shows the exact percentage, none leaves annotations out
 - `compression_level` (enum: off | lite | standard | max, default `lite` — env `LEAN_CTX_COMPRESSION`) — Unified output-style level for the model's prose (not tool-output compression). lite=plain concise (default), standard/max=denser symbolic 'power modes'
 - `config_profile` (string, default `""` — env `LEAN_CTX_CONFIG_PROFILE`) — Named configuration overlay to merge from [profiles.<name>]
 - `content_defined_chunking` (bool, default `false`) — Enable Rabin-Karp chunking for cache-optimal output ordering
@@ -42,10 +44,10 @@ Top-level configuration keys
 - `execute_allowed_languages` (array, default `[]`) — Languages ctx_execute runs without asking (python, javascript, ...). Written when you answer its approval prompt with always allow; shell code follows the shell allowlist instead. Global only
 - `extra_ignore_patterns` (string[], default `[]`) — Extra glob patterns to ignore in graph/overview/preload
 - `extra_roots` (string[], default `[]` — env `LEAN_CTX_EXTRA_ROOTS`) — Extra project roots for multi-root workspaces (auto-added to PathJail allow-list)
-- `graph_index_max_files` (u64, default `15000`) — Maximum files in graph index. 0 = unlimited (default). Set >0 to cap for constrained systems
+- `graph_index_max_files` (u64, default `15000`) — Maximum files in graph index (default 15000). 0 = unlimited. Lower it to cap constrained systems
 - `hook_binary` (string?, default `null` — env `LEAN_CTX_HOOK_BINARY`) — Verbatim binary path/expression for generated agent-hook commands (e.g. $HOME/.local/bin/lean-ctx) — for settings files synced across machines with different usernames. Shell-expanded by the hook host at run time; doctor accepts it as current. Empty = automatic absolute-path resolution
 - `hook_mode` (enum: auto | hybrid | replace | mcp, default `auto` — env `LEAN_CTX_HOOK_MODE`) — How lean-ctx integrates with agents. auto (default): Hybrid for every hook-capable agent — native calls are not refused, known commands are rewritten through lean-ctx; Claude Code's tool list leaves out native Grep/Glob (no refusals, searches stay compressed). hybrid: the same, with Grep/Glob back in Claude Code. replace: deny native Grep/Glob (and non-rewritable shell where the host supports it) so ctx_* MCP tools are the only path; also set by `lean-ctx harden --hard`. mcp: MCP server only, no hooks
-- `journal_enabled` (bool, default `true`) — Write human-readable activity journal to ~/.lean-ctx/journal.md
+- `journal_enabled` (bool, default `false`) — Write human-readable activity journal to ~/.lean-ctx/journal.md
 - `max_disk_mb` (u64, default `0` — env `LEAN_CTX_MAX_DISK_MB`) — Simplified disk budget in MB (0 = disabled). Distributes: archive ~25%, BM25 ~10%
 - `max_index_threads` (usize, default `0` — env `LEANCTX_INDEX_THREADS`) — Cap rayon threads for the CPU-heavy index build (0 = all cores). Bounds per-instance CPU so concurrent sessions don't saturate the host on startup
 - `max_ram_percent` (u8, default `5` — env `LEAN_CTX_MAX_RAM_PERCENT`) — Soft process-RSS target as % of system RAM (1-50, default 5); eviction/throttling policy, not an OS hard cap
@@ -53,7 +55,7 @@ Top-level configuration keys
 - `mcp_idle_exit_minutes` (u64, default `0` — env `LEAN_CTX_MCP_IDLE_EXIT_MINUTES`) — Exit a stdio MCP server after this many minutes without a tool call (0 = never, default). Hosts that do not restart servers (Codex) lose lean-ctx in a resumed thread
 - `mcp_import_allow_unverified` (bool, default `false`) — Let MCP tools (ctx_handoff import, ctx_pack import) import bundles and packages that are unsigned or signed by a key not pinned in trusted-signers.toml. A tool argument cannot grant this (prompt injection); CLI imports keep --allow-unsigned. Global-only
 - `mcp_max_rss_mb` (u64, default `512` — env `LEAN_CTX_MCP_MAX_RSS_MB`) — Per-process RSS target (MB) of each stdio MCP server; the guardian evicts above the lower of this and max_ram_percent (default 512, 0 = percent only)
-- `memory_cleanup` (enum: aggressive | shared, default `aggressive` — env `LEAN_CTX_MEMORY_CLEANUP`) — Controls how aggressively memory is freed when idle
+- `memory_cleanup` (enum: aggressive | shared, default `shared` — env `LEAN_CTX_MEMORY_CLEANUP`) — Controls how aggressively memory is freed when idle. shared (default): cache kept for 1 hour. aggressive: cleared after 5 minutes idle, for low-memory devices
 - `memory_profile` (enum: low | balanced | performance, default `performance` — env `LEAN_CTX_MEMORY_PROFILE`) — Controls RAM vs feature trade-off (performance = max quality)
 - `minimal_overhead` (bool, default `true` — env `LEAN_CTX_MINIMAL`) — Skip session/knowledge/gotcha blocks in MCP instructions
 - `no_degrade` (boolean, default `false`) — Disable all automatic read-mode degradation. Override via LCTX_NO_DEGRADE=1
@@ -67,8 +69,12 @@ Top-level configuration keys
 - `preserve_compact_formats` (string[], default `["toon"]`) — Already-compact output formats preserved verbatim instead of recompressed (e.g. ["toon"]). Set to [] to disable
 - `profile` (string, default `""`) — Persistent profile name. Checked after LEAN_CTX_PROFILE env var. Set via: lean-ctx config set profile passthrough
 - `profiles` (table, default `{}`) — Named partial configuration overlays; nested tables merge recursively over base settings
+- `progressive_disclosure` (bool, default `true` — env `LEAN_CTX_PROGRESSIVE_DISCLOSURE`) — First reads of large files return a compact overview (signatures or map) instead of the full content; explicit mode= or lines= always bypass it
+- `progressive_signatures_max` (u32, default `500`) — Progressive reads: a file longer than progressive_threshold_lines and up to this many lines is shown as signatures; a longer file is shown as a map
+- `progressive_threshold_lines` (u32, default `100`) — With progressive_disclosure, files with fewer lines than this are always delivered in full
 - `project_root` (string?, default `null` — env `LEAN_CTX_PROJECT_ROOT`) — Explicit project root directory. Prevents accidental home-directory scans
 - `prompt_reinject` (enum: auto | on | off, default `auto` — env `LEAN_CTX_PROMPT_REINJECT`) — Per-turn tool-routing reinjection (#1288): the UserPromptSubmit hook emits a one-line additionalContext reminder of the ctx_* routing, so it post-dates session-level harness instructions preferring native Bash. auto (default): off — the rules channel already carries the routing once (A3); on: every turn. Costs ~45 tokens per turn when active
+- `proxy_allowed_hosts` (string[], default `[]`) — Host names or IPs (without port) the proxy accepts in the Host header when it listens on a non-loopback address; guards against DNS rebinding. Loopback names are always allowed. Empty with a non-loopback bind: only loopback Host headers pass
 - `proxy_enabled` (bool?, default `null`) — Enable/disable the proxy layer. null = auto-detect, true = force on, false = force off
 - `proxy_loopback_open` (bool, default `false`) — Skip ALL proxy authentication on loopback binds. MCP/HTTP clients work without tokens. Ignored on non-loopback (gateway mode)
 - `proxy_port` (u16?, default `null`) — Custom proxy port (default: 4444). Useful for multi-user systems. Env: LEAN_CTX_PROXY_PORT
@@ -80,7 +86,7 @@ Top-level configuration keys
 - `recovery_hints` (enum: off | minimal | full, default `minimal`) — Verbosity of the reactive recovery footer on compressed output (path-first, MCP-optional)
 - `redirect_exclude` (string[], default `[]`) — File globs lean-ctx delivers verbatim: native reads skip the hook redirect and automatic ctx_read modes return them in full (e.g. ["docs/**", "*.json"]). LEAN_CTX_HOOK_EXCLUDE (comma-separated) takes precedence.
 - `reference_results` (bool, default `false` — env `LEAN_CTX_REFERENCE_RESULTS`) — Store large tool outputs as references instead of inline content
-- `response_verbosity` (enum: normal | compact | minimal, default `normal` — env `LEAN_CTX_RESPONSE_VERBOSITY`) — Controls how verbose tool responses are
+- `response_verbosity` (enum: full | headers_only, default `full` — env `LEAN_CTX_RESPONSE_VERBOSITY`) — Controls how verbose tool responses are. full (default): the whole tool output. headers_only: one header line per tool call instead of the output. Legacy values from older docs still load: normal and compact read as full, minimal as headers_only
 - `rules_injection` (enum: shared | dedicated | off, default `shared`) — How rules load for CLAUDE.md/AGENTS.md/GEMINI.md agents: shared block, dedicated (no shared-file edits; SessionStart hook / instructions[] / context.fileName), or off (write no rules file — for hosts that supply their own steering or phase-isolated/non-caching harnesses). Override via LEAN_CTX_RULES_INJECTION
 - `rules_scope` (enum: both | global | project, default `both`) — Where agent rule files are installed. Override via LEAN_CTX_RULES_SCOPE
 - `sandbox_level` (u8, default `0` — env `LEAN_CTX_SANDBOX_LEVEL`) — Sandbox strictness level (0=default, 1=strict, 2=paranoid)
@@ -89,11 +95,13 @@ Top-level configuration keys
 - `session_retention_days` (u32, default `7` — env `LEAN_CTX_SESSION_RETENTION_DAYS`) — Retention window for explicit session cleanup; independent from archive retention and preserves the newest session per project
 - `shadow_mode` (bool, default `true` — env `LEAN_CTX_SHADOW_MODE`) — Default on: lean-ctx steers agents to ctx_* MCP tools, and an explicit hook_mode = "replace" may deny native tools. shadow_mode = false caps every agent at Hybrid — native tools are never denied.
 - `shell_activation` (enum: always | agents-only | off, default `agents-only` — env `LEAN_CTX_SHELL_ACTIVATION`) — Controls when the shell hook auto-activates aliases (agents-only since #699: transparent in plain human terminals)
+- `shell_allow_inline_scripts` (bool, default `false` — env `LEAN_CTX_SHELL_ALLOW_INLINE_SCRIPTS`) — Allow inline code such as python3 -c or node -e in ctx_shell. Off by default because inline code leaves no file to audit
 - `shell_allow_writes` (bool, default `false` — env `LEAN_CTX_SHELL_ALLOW_WRITES`) — Allow ctx_shell file-write redirects (>, >>, tee, heredoc-to-file, curl -o, wget default mode). Default false — prefer the native Write/Edit tool. The real command gating (allowlist, dangerous-pattern, interpreter-eval) still applies
-- `shell_allowlist` (array, default `[]` — env `LEAN_CTX_SHELL_ALLOWLIST`) — Optional shell command allowlist. When non-empty, only listed binaries are permitted
+- `shell_allowlist` (array, default `null` — env `LEAN_CTX_SHELL_ALLOWLIST`) — Shell command allowlist: only listed binaries are permitted. Unset = the built-in list of common dev tools. Setting it replaces the whole built-in list; use shell_allowlist_extra to add commands. An empty list disables the allowlist
 - `shell_allowlist_extra` (array, default `[]`) — Commands merged on top of shell_allowlist without replacing the defaults. Managed via `lean-ctx allow <cmd>`
 - `shell_allowlist_subcommand_scoping` (bool, default `true`) — Scope a multi-word shell_allowlist entry to the exact subcommand/prefix it names (GH #1419). Default true; set false to fall back to base-binary-only matching.
 - `shell_approval` (enum: ask | off, default `ask` — env `LEAN_CTX_SHELL_APPROVAL`) — Whether ctx_shell may ask you to approve a command the shell allowlist does not name. ask (default): when the MCP client supports elicitation, a command refused only for unlisted programs is put to you (allow once, for this session, always, or deny); hard blocks (eval, inline interpreter code, dangerous flags) are never asked about. off: refuse without asking. Global only
+- `shell_heavy_prefixes` (string[], default `[]`) — Extra command prefixes that get the long timeout for heavy commands, added to the built-in list. Example: ["python3 ", "./scripts/"]
 - `shell_heavy_timeout_secs` (u64?, default `null` — env `LEAN_CTX_SHELL_HEAVY_TIMEOUT_SECS`) — Shell command timeout (seconds) for heavy commands (cargo build/test, make, docker build, git commit/push). null = built-in 10-minute ceiling
 - `shell_hook_disabled` (bool, default `false` — env `LEAN_CTX_NO_HOOK`) — Disable shell hook injection
 - `shell_hook_mode` (enum: auto | rewrite | deny, default `auto` — env `LEAN_CTX_SHELL_HOOK_MODE`) — How the PreToolUse shell hook treats native Bash/Shell calls (#1278). rewrite: rewrite known read/search/list commands, unknown commands pass through raw. deny: block native shell outright so every command goes through ctx_shell (fail-opens: lean-ctx disabled, MCP daemon dead, explicit shadow-only surface). auto (default): currently rewrite
@@ -110,6 +118,8 @@ Top-level configuration keys
 - `theme` (string, default `default`) — Dashboard color theme
 - `tool_profile` (enum: minimal | standard | power, default `""`) — Tool visibility profile: minimal (5 tools), standard (16), power (all). Override via LEAN_CTX_TOOL_PROFILE
 - `tools_enabled` (string[], default `[]`) — Explicit list of enabled tool names. Used only when no tool_profile is pinned (tool_profile takes precedence); leave tool_profile unset to apply this list. The universal invoker ctx_call stays advertised so unlisted tools remain reachable — add it to disabled_tools (disabled_tools = ["ctx_call"]) to make this allowlist authoritative.
+- `turn_fresh_limit` (usize, default `4096` — env `LEAN_CTX_TURN_FRESH_LIMIT`) — Maximum fresh tokens in one tool response (turn budget); larger output is compressed further. 0 = unlimited
+- `turn_fresh_limit_verbatim` (usize, default `32768` — env `LEAN_CTX_TURN_FRESH_LIMIT_VERBATIM`) — Turn budget for a response the caller asked to be verbatim (ctx_read raw=true or mode="raw"). 0 = unlimited
 - `ultra_compact` (bool, default `false`) — Legacy flag for maximum compression (use compression_level instead)
 - `update_check_disabled` (bool, default `false` — env `LEAN_CTX_NO_UPDATE_CHECK`) — Disable the daily version check
 - `write_allow_paths` (string[], default `[]`) — Extra absolute paths for ctx_shell redirects, tee output and downloads, beyond the scratch dirs. Capture into the session's project and allow_paths/extra_roots is always allowed; empty = OS temp directories only
@@ -157,6 +167,28 @@ Cross-project boundary and access control policies
 - `cross_project_search` (bool, default `false`) — Allow searching across project boundaries
 - `universal_gotchas_enabled` (bool, default `true`) — Load universal (cross-project) gotchas
 
+## `[cloud]`
+
+LeanCTX: workspace knowledge, policies and the shared agent bus.
+
+- `auto_capture` (bool, default `true`) — Run the capture gate on session learnings and share what passes (renamed from auto_draft).
+- `bus` (string: auto | off, default `auto`) — Relay the agent bus through LeanCTX (auto) or keep it local (off).
+- `enabled` (bool, default `null`) — Pause all LeanCTX traffic with false; unset means on while this computer is connected.
+- `metrics_upload` (bool, default `true`) — Send hourly instance metrics to LeanCTX (counts only, including full re-fetches and unregulated program names; never content).
+- `models_anthropic_agents` (bool, default `false`) — Let Anthropic-shaped agents reach the subscription models through shape-xlat routing aliases; false means OpenAI-shaped agents only. Owner question Q3 is open: true takes effect only once it is decided.
+- `models_url` (string, default `null`) — Origin of the LeanCTX models gateway for the leanctx provider; unset means https://models.<cloud host>. Only the LeanCTX host or a direct subdomain of it is honoured.
+- `presence_names` (bool, default `true`) — Show your team what your agents are working on: the status line each agent sets itself, with paths and secrets removed (only through a server that shows it to your team alone); false keeps presence to role, state and this machine's short name.
+- `pull_interval_minutes` (integer, default `5`) — Minutes between LeanCTX sync passes (1-60; values outside are clamped).
+- `queen_identity` (string: warn | enforce, default `warn` — env `LEAN_CTX_CLOUD_QUEEN_IDENTITY`) — A bus sender presenting as the app's coordinator session that is no registered coordinator session: warn (pass, log in bus/queen-warnings.json, mark for the receiver) or enforce (refuse); any other value counts as enforce. Enforce only once queen-sessions.json lists every coordinator session.
+- `receipts_upload` (bool, default `true`) — Upload context receipts to LeanCTX.
+- `root_key` (string, default `null`) — Root public key (base64 Ed25519) of a self-hosted LeanCTX server.
+- `runtime_consent` (bool, default `false`) — You agreed to install the proprietary Intelligence runtime your plan licenses (set by `cloud connect` or `cloud runtime install`).
+- `url` (string, default `https://cloud.leanctx.com`) — LeanCTX origin (https; a self-hosted LeanCTX server may use any https URL).
+- `vault_labels` (bool, default `true`) — Send checkout folder names as vault labels.
+- `worker.max_tasks_per_day` (integer, default `null`) — Worker mode: at most this many claimed tasks per day on this machine; only tightens the opt-in budget set on the web.
+- `worker.max_tokens_per_day` (integer, default `null`) — Worker mode: stop claiming once the day's results reported this many tokens; only tightens the opt-in budget.
+- `worker.max_usd_micros_per_day` (integer, default `null`) — Worker mode: stop claiming once the day's results reported this cost (USD millionths); only tightens the opt-in budget.
+
 ## `[context]`
 
 Fixed-context budget accounting (#964)
@@ -192,7 +224,7 @@ Model declaration for measured-vs-estimated cost reporting
 
 ## `[cross_agent]`
 
-Cross-agent memory sharing and semantic retrieval (Hive adaptation)
+Cross-agent memory sharing and semantic retrieval (LeanCTX adaptation)
 
 - `auto_extract` (bool, default `true`) — Auto-extract decisions from completed sessions
 - `cross_agent_sync` (bool, default `true`) — Share knowledge facts across agent sessions
@@ -213,6 +245,12 @@ MCP decision-loop runtime settings
 
 - `enabled` (bool, default `true`) — Enable the MCP decision-loop runtime
 - `max_filter_level` (u8, default `0`) — Maximum lossy post-dispatch triage level (0 disables output filtering)
+
+## `[decisions]`
+
+Decision layer (.leanctx/decisions/*.toml): pre-edit check mode
+
+- `enforce` (string, default `hint`) — Pre-edit check of .leanctx/decisions: hint (report), refuse (strict: edit not written), off
 
 ## `[embedding]`
 
@@ -266,24 +304,8 @@ Claude Code governor (`hook govern`): rule modes (env LEAN_CTX_GOVERNOR_* overri
 - `r2` (enum: on | shadow | off, default `shadow` — env `LEAN_CTX_GOVERNOR_R2`) — Governor rule r2: lossless repeat collapse of large Bash output. Unset = built-in default; a governor install writes on (r3: shadow). LEAN_CTX_GOVERNOR caps every rule
 - `r3` (enum: on | shadow | off, default `shadow` — env `LEAN_CTX_GOVERNOR_R3`) — Governor rule r3: output already in context (never above shadow). Unset = built-in default; a governor install writes on (r3: shadow). LEAN_CTX_GOVERNOR caps every rule
 - `r4` (enum: on | shadow | off, default `shadow` — env `LEAN_CTX_GOVERNOR_R4`) — Governor rule r4: template collapse of large Bash output. Unset = built-in default; a governor install writes on (r3: shadow). LEAN_CTX_GOVERNOR caps every rule
-
-## `[hive]`
-
-LeanCTX | Hive: workspace knowledge, policies and the shared agent bus.
-
-- `auto_capture` (bool, default `true`) — Run the capture gate on session learnings and share what passes (renamed from auto_draft).
-- `bus` (string: auto | off, default `auto`) — Relay the agent bus through Hive (auto) or keep it local (off).
-- `enabled` (bool, default `null`) — Pause all Hive traffic with false; unset means on while this machine is connected.
-- `metrics_upload` (bool, default `true`) — Send hourly instance metrics to Hive (counts only, including full re-fetches and unregulated program names; never content).
-- `pull_interval_minutes` (integer, default `5`) — Minutes between Hive sync passes (1-60; values outside are clamped).
-- `receipts_upload` (bool, default `true`) — Upload context receipts to Hive.
-- `root_key` (string, default `null`) — Root public key (base64 Ed25519) of a self-hosted Hive.
-- `runtime_consent` (bool, default `false`) — You agreed to install the proprietary Intelligence runtime your plan licenses (set by `hive connect` or `hive runtime install`).
-- `url` (string, default `https://hive.leanctx.com`) — Hive origin (https; a self-hosted Hive may use any https URL).
-- `vault_labels` (bool, default `true`) — Send checkout folder names as vault labels.
-- `worker.max_tasks_per_day` (integer, default `null`) — Worker mode: at most this many claimed tasks per day on this machine; only tightens the opt-in budget set on the web.
-- `worker.max_tokens_per_day` (integer, default `null`) — Worker mode: stop claiming once the day's results reported this many tokens; only tightens the opt-in budget.
-- `worker.max_usd_micros_per_day` (integer, default `null`) — Worker mode: stop claiming once the day's results reported this cost (USD millionths); only tightens the opt-in budget.
+- `r5` (enum: on | shadow | off, default `on` — env `LEAN_CTX_GOVERNOR_R5`) — Governor rule r5: outline instead of a first whole read of a large code file (Read, `cat <file>`, Code Mode script reads). Unset = built-in default; a governor install writes on (r3: shadow). LEAN_CTX_GOVERNOR caps every rule
+- `r6` (enum: on | shadow | off, default `shadow` — env `LEAN_CTX_GOVERNOR_R6`) — Governor rule r6: large Grep content result grouped by file (ripgrep --heading layout, lossless). Unset = built-in default; a governor install writes on (r3: shadow). LEAN_CTX_GOVERNOR caps every rule
 
 ## `[ide_paths]`
 
@@ -464,7 +486,7 @@ Proxy upstream configuration for API routing
 - `effort` (enum: off | minimal | low | medium | high, default `off` — env `LEAN_CTX_PROXY_EFFORT`) — Cache-safe cross-provider reasoning-effort control (#834). off (default) = no-op. minimal|low|medium|high pins the model's reasoning depth across providers: lean-ctx translates it to OpenAI reasoning_effort / reasoning.effort, Anthropic output_config.effort, and Gemini thinkingConfig (thinkingLevel on 3.x, thinkingBudget on 2.5 pro/flash), only on models that accept it and only when the client didn't set its own value. The level is a constant, so it never breaks the provider prompt cache (unlike per-turn effort routing). Anthropic is dialed only when the client already requested adaptive thinking
 - `gemini_upstream` (string?, default `null`) — Custom upstream URL for Gemini API proxy
 - `history_mode` (enum: cache-aware | rolling | off, default `cache-aware` — env `LEAN_CTX_PROXY_HISTORY_MODE`) — History pruning strategy. cache-aware: frozen boundaries that keep provider prompt caches valid (default). rolling: legacy moving window (max raw savings, breaks prompt caching). off: never prune
-- `live_compress` (bool, default `true` — env `LEAN_CTX_PROXY_LIVE_COMPRESS`) — Live-compress non-protected tool_result content on the wire (#481). Default true. Set false for a meter-only proxy — real billed/cache token metering with zero request rewriting (combine with history_mode = "off" and no role_aggressiveness for a byte-unchanged body)
+- `live_compress` (bool, default `true` — env `LEAN_CTX_PROXY_LIVE_COMPRESS`) — Live-compress non-protected tool_result content on the wire (#481). Default true. Set false for a meter-only proxy — real billed/cache token metering with zero request rewriting (combine with history_mode = "off", long_session_elide = false (env LEAN_CTX_PROXY_LONG_SESSION_ELIDE=off, the default) and no role_aggressiveness for a byte-unchanged body)
 - `live_compress_exclude` (string[], default `["serena"]`) — Tool-name patterns (case-insensitive substring) whose tool_result is never live-compressed — treated as protected, like a file read (#481). Unset protects Serena's code-reading tools; set an explicit list to narrow it, or [] to disable
 - `long_session_elide` (bool, default `false` — env `LEAN_CTX_PROXY_LONG_SESSION_ELIDE`) — Long-session elision for Anthropic. Once a conversation's messages pass 180 000 characters, tool output older than the live window (at least the last 8 messages) and longer than 2 000 characters is replaced by a one-line stub; the full text is archived in a private, content-addressed file under the lean-ctx state directory that the stub names (readable with cat). The window advances in steps of 16 messages, so the cached prefix is rewritten once per step, not every turn. It applies to every turn of such a session, prompt turns included, so they send the same prefix as the tool turn before. Opt-in: on long Claude Code sessions (Haiku 5.5, three runs, 44 tasks per arm) it cut cost to x0.67-0.92 against native but solved 37 of 44 tasks against 42 of 44, when the model answered without reading back an elided early output. Default false
 - `meter_openai_usage` (bool, default `true`) — Inject stream_options.include_usage into streamed OpenAI Chat Completions so the final chunk reports real token usage for the measured spend meter. Default true
@@ -553,7 +575,7 @@ AI session summaries: periodic, semantically-recallable session digests
 
 Privacy-safe default-on telemetry with explicit opt-out
 
-- `enabled` (bool, default `true`) — Enable anonymous product telemetry (cumulative daily aggregates — no code, paths or PII)
+- `enabled` (bool, default `true`) — Enable pseudonymous product telemetry (cumulative daily aggregates — no code, paths or PII)
 - `preference` (enum: default_on | explicitly_enabled | explicitly_disabled, default `default_on`) — Whether telemetry is using the v4 default or an explicit user choice
 
 ## `[updates]`
@@ -574,4 +596,76 @@ User-only value surface: status line, recaps, prompt segment, milestones. Every 
 - `notifications` (bool, default `true`) — OS notifications for milestones in mode milestones or verbose, at most one per day (default true)
 - `recap_every_turns` (u32, default `5`) — A turn recap is considered every N agent turns (default 5)
 - `recap_min_tokens` (u64, default `10000`) — Show a turn recap only when the window saved at least this many tokens or a security event happened (default 10000)
+
+## Keys without a schema entry
+
+The loader accepts these keys and `lean-ctx config init --full` writes them, but they have no description in the schema yet. `config set` does not know them; edit `config.toml` directly.
+
+- `agents.active_worker_lease_seconds` (default `120`)
+- `agents.gc_interval_minutes` (default `10`)
+- `agents.logical_session_ttl_seconds` (default `180`)
+- `agents.max_scratchpad_entries` (default `200`)
+- `agents.presence_ttl_hours` (default `24`)
+- `agents.scratchpad_default_ttl_hours` (default `12`)
+- `cache.compose_cache_enabled` (default `true`)
+- `cache.derivations_enabled` (default `false`)
+- `cache.derivations_max_bytes` (default `0`)
+- `cache.l1_ttl_secs` (default `300`)
+- `cache.l2_max_entries` (default `10000`)
+- `cache.l2_ttl_secs` (default `3600`)
+- `cache.l3_max_bytes` (default `500000000`)
+- `cloud.worker` (default `{}`)
+- `code_health.annotate_reads` (default `true`)
+- `code_health.cognitive_threshold` (default `15`)
+- `code_health.gate` (default `"warn"`)
+- `code_health.inject_context` (default `false`)
+- `code_health.naming` (default `true`)
+- `conversation.compression_enabled` (default `false`)
+- `conversation.compression_threshold_tokens` (default `50000`)
+- `conversation.drop_score_below` (default `0.2`)
+- `conversation.min_score_to_preserve` (default `0.5`)
+- `conversation.preserve_last_n_turns` (default `10`)
+- `enterprise.always_inject_headers` (default `false`)
+- `enterprise.disabled` (default `false`)
+- `gateway.compress_output` (default `false`)
+- `gateway.handle_spill` (default `false`)
+- `gateway.index_output` (default `false`)
+- `gateway.output_budget_tokens` (default `2000`)
+- `gateway.servers` (default `[]`)
+- `gateway_server` (default `{}`)
+- `knowledge_routing.enabled` (default `true`)
+- `knowledge_routing.hint_prefix` (default `"--- Knowledge Context ---"`)
+- `knowledge_routing.max_references` (default `5`)
+- `loop_detection.tool_total_limits.ctx_read` (default `100`)
+- `loop_detection.tool_total_limits.ctx_search` (default `80`)
+- `loop_detection.tool_total_limits.ctx_shell` (default `50`)
+- `memory.admission.auto_merge_similarity` (default `0.9`)
+- `memory.admission.enabled` (default `true`)
+- `memory.admission.min_salience` (default `0`)
+- `memory.compaction.enabled` (default `true`)
+- `memory.compaction.max_confidence` (default `0.5`)
+- `memory.compaction.max_confirmations` (default `1`)
+- `memory.compaction.min_cluster` (default `4`)
+- `memory.compaction.similarity` (default `0.5`)
+- `memory.lifecycle.prune_unretrieved_after_days` (default `90`)
+- `ocla.delivery.delivery_for_subagents` (default `true`)
+- `ocla.delivery.enabled` (default `true`)
+- `ocla.delivery.max_entries` (default `4096`)
+- `ocla.delivery.ttl_minutes` (default `30`)
+- `providers.mcp_bridges` (default `{}`)
+- `proxy.baseline` (default `{}`)
+- `proxy.cache_share.open_model_patterns` (default `[]`)
+- `proxy.cache_share.open_model_providers` (default `[]`)
+- `proxy.pipeline.enable_dedup` (default `true`)
+- `proxy.pipeline.enable_knowledge_routing` (default `true`)
+- `proxy.pipeline.enable_prose` (default `true`)
+- `proxy.pipeline.min_savings_pct` (default `5`)
+- `proxy.providers` (default `[]`)
+- `proxy.routing.aliases` (default `{}`)
+- `response_shaping.enabled` (default `true`)
+- `response_shaping.mode` (default `"gentle"`)
+- `shadow.enabled` (default `false`)
+- `shadow.report_dir` (default `""`)
+- `shadow.report_interval` (default `10`)
+- `value_display.statusline` (default `"brand"`)
 

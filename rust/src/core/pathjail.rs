@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::core::error::PathJailError;
 
+pub use crate::core::pathjail_write::{rebuild_below, write_below};
+
 /// `allow_paths` / `extra_roots` come from `config.toml`, where no shell ever
 /// runs — users writing `"$HOME/code"` or `"~/code"` got a literal,
 /// never-matching prefix and concluded the whole option was broken (GH #392).
@@ -312,7 +314,7 @@ pub fn is_read_only_path(candidate: &Path) -> bool {
 /// The canonicalized nearest-existing-ancestor of `candidate` with the
 /// not-yet-existing remainder re-appended. Resolves symlinks so a symlink
 /// *into* a guarded root cannot launder a write past a prefix check.
-fn canonical_target(candidate: &Path) -> PathBuf {
+pub(crate) fn canonical_target(candidate: &Path) -> PathBuf {
     match canonicalize_existing_ancestor(candidate) {
         Some((mut p, remainder)) => {
             for part in remainder.iter().rev() {
@@ -336,12 +338,22 @@ pub fn enforce_writable(candidate: &Path) -> Result<(), String> {
     // This boundary covers caller-selected edit/backup/export destinations.
     // Engine-owned knowledge persistence uses its own authorized store writer.
     crate::core::protected_store::enforce_protected_store_path(candidate)?;
-    // Hive policies and limits are never changed by an agent (Release B).
-    if crate::core::policy::hive_floor::is_policy_path(&canonical_target(candidate)) {
+    // Cloud policies and limits are never changed by an agent (Release B).
+    if crate::core::policy::cloud_floor::is_policy_path(&canonical_target(candidate)) {
         return Err(format!(
-            "Hive policy files are written by the instance only; agents cannot change them: {}",
+            "LeanCTX policy files are written by the instance only; agents cannot change them: {}",
             candidate.display()
         ));
+    }
+    // The session's own rights profile (process-v1 §9) narrows every write,
+    // under a Workspace too: own worktree only, never a locked path.
+    crate::core::session_rights::check_write(candidate)?;
+    // A project adopted from a first path keeps its VCS metadata and
+    // execution hooks closed until the user declares it (activation #3).
+    if let Some(denial) =
+        super::pathjail_autobind::adopted_write_denial(&canonical_target(candidate))
+    {
+        return Err(denial);
     }
     // Under a Workspace a write needs a read-write root (#2120).
     match crate::core::workspace_authority::current() {
@@ -389,7 +401,8 @@ pub fn enforce_writable(candidate: &Path) -> Result<(), String> {
 fn home_allow_dirs(home: &Path, ide_dirs_allowed: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if ide_dirs_allowed {
-        let targets = crate::core::editor_registry::build_targets(home);
+        // Cached per home and config generation (#2195); see `ide_dirs`.
+        let targets = ide_dirs::editor_targets(home);
         collect_ide_allow_dirs(home, &targets, &mut out);
     }
     out
@@ -668,6 +681,13 @@ const LANGUAGE_CACHE_PATTERNS: &[(&str, &str, &str)] = &[
         "/.pyenv/versions/",
         "pyenv Python installations",
         "~/.pyenv/versions",
+    ),
+    // Embedded frameworks, toolchains and libraries PlatformIO installs for
+    // every project; agents read their headers and sources like a registry.
+    (
+        "/.platformio/packages/",
+        "PlatformIO packages",
+        "~/.platformio/packages",
     ),
 ];
 
@@ -1166,11 +1186,14 @@ fn jail_path_checked(
         if !allowed {
             let is_suspicious = crate::core::pathutil::is_suspicious_root(&root);
             let mut hint = if is_suspicious || root == std::path::Path::new("/") {
-                ". lean-ctx has not bound this session to a project yet (the host reported \
-                     no project directory). Relative paths cannot bind it: pass one \
+                format!(
+                    ". {}. lean-ctx has not bound this session to a project yet (the host \
+                     reported no project directory). Relative paths cannot bind it: one \
                      absolute path inside the project, e.g. /home/me/code/my-app/README.md, \
-                     and it stays the session project; if it persists: lean-ctx doctor --fix"
-                    .to_string()
+                     binds it and it stays the session project; if it persists, the user \
+                     runs: lean-ctx doctor --fix",
+                    super::pathjail_scope::AGENT_BIND_ACTION
+                )
             } else {
                 super::pathjail_scope::escape_hint(candidate, &base, &root)
             };
@@ -1328,6 +1351,9 @@ fn reject_symlink_on_windows(path: &Path) -> Result<(), PathJailError> {
     }
     Ok(())
 }
+
+#[path = "pathjail_ide_dirs.rs"]
+mod ide_dirs;
 
 #[cfg(all(test, windows))]
 #[path = "pathjail_windows_tests.rs"]

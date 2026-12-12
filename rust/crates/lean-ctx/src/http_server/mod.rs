@@ -37,6 +37,8 @@ use lean_ctx_server::tools::LeanCtxServer;
 mod config;
 mod discovery;
 mod handlers;
+mod local_service;
+mod oauth;
 mod relay_rate;
 mod relay_replay;
 mod relay_replay_async;
@@ -106,6 +108,8 @@ struct AppState {
     /// Serving the local daemon socket: a tool call may name its project.
     local_ipc: bool,
     project_servers: Arc<ProjectServers>,
+    /// The OAuth authorization server (`serve --oauth`); TCP only.
+    oauth: Option<Arc<oauth::OAuthState>>,
 }
 
 /// One server per project a CLI call named, so a call from project B never
@@ -221,57 +225,76 @@ impl RateLimiter {
 
 async fn auth_middleware(
     State(state): State<AppState>,
-    req: Request<axum::body::Body>,
+    mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     if state.token.is_none() {
         return next.run(req).await;
     }
 
+    let path = req.uri().path().to_string();
     // Relay deliveries authenticate against their selected peer channel; the
     // general server bearer must not become a second singleton authority.
-    if req.uri().path() == "/a2a/deliver" && !state.a2a_peers.peers.is_empty() {
+    if path == "/a2a/deliver" && !state.a2a_peers.peers.is_empty() {
         return next.run(req).await;
     }
 
-    if req.uri().path() == "/health" {
+    if path == "/health" {
+        return next.run(req).await;
+    }
+
+    // OAuth discovery, registration, consent and token endpoints are how a
+    // client without a token gets one.
+    if state.oauth.is_some() && oauth::is_public_path(&path) {
         return next.run(req).await;
     }
 
     let expected = state.token.as_deref().unwrap_or("");
     let Some(h) = req.headers().get(header::AUTHORIZATION) else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing Authorization header",
-        );
+        return unauthorized(&state, "missing Authorization header", None);
     };
     let Ok(s) = h.to_str() else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "malformed Authorization header",
-        );
+        return unauthorized(&state, "malformed Authorization header", None);
     };
     let Some(token) = s
         .strip_prefix("Bearer ")
         .or_else(|| s.strip_prefix("bearer "))
     else {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Authorization must use the Bearer scheme",
-        );
+        return unauthorized(&state, "Authorization must use the Bearer scheme", None);
     };
-    if !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "invalid bearer token",
-        );
-    }
+    let kind = if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+        oauth::AuthKind::Owner
+    } else if let Some(client_id) = state
+        .oauth
+        .as_deref()
+        .and_then(|o| o.verify_access(token, oauth::unix_now()))
+    {
+        if !oauth::oauth_may_call(req.method(), &path) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "insufficient_scope",
+                "an OAuth client may not call this route; it needs the instance token",
+            );
+        }
+        oauth::AuthKind::OAuth { client_id }
+    } else {
+        return unauthorized(&state, "invalid bearer token", Some("invalid_token"));
+    };
+    req.extensions_mut().insert(kind);
 
     next.run(req).await
+}
+
+/// A 401; with OAuth on it points the client at the protected resource
+/// metadata (MCP authorization, RFC 9728 §5.1).
+fn unauthorized(state: &AppState, message: &str, error: Option<&str>) -> Response {
+    let mut resp = json_error(StatusCode::UNAUTHORIZED, "unauthorized", message);
+    if let Some(oauth) = state.oauth.as_deref()
+        && let Ok(value) = axum::http::HeaderValue::from_str(&oauth.challenge(error))
+    {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, value);
+    }
+    resp
 }
 
 /// Structured REST error envelope: `{ "error": <human message>, "error_code": <stable code> }`.
@@ -300,10 +323,20 @@ async fn rate_limit_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    if is_diagnostic_path(req.uri().path()) {
+        return next.run(req).await;
+    }
     if !state.rate.allow().await {
+        lean_ctx::core::request_ledger::refused();
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     next.run(req).await
+}
+
+/// Health routes answer from counters, never from the work queue: they must
+/// stay reachable exactly when every request slot is taken (#2197).
+fn is_diagnostic_path(path: &str) -> bool {
+    matches!(path, "/health" | "/v1/health")
 }
 
 async fn concurrency_middleware(
@@ -311,7 +344,11 @@ async fn concurrency_middleware(
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    if is_diagnostic_path(req.uri().path()) {
+        return next.run(req).await;
+    }
     let Ok(permit) = state.concurrency.clone().try_acquire_owned() else {
+        lean_ctx::core::request_ledger::refused();
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let permit = Arc::new(permit);
@@ -325,9 +362,29 @@ async fn health() -> impl IntoResponse {
     (StatusCode::OK, "ok\n")
 }
 
+/// `GET /v1/health`: liveness plus the request ledger (#2197) — counters,
+/// the oldest pending request's method, stage and age, and the last tool
+/// completion. Method names only; no arguments, paths or content.
+async fn v1_health() -> impl IntoResponse {
+    let snapshot = lean_ctx::core::request_ledger::snapshot()
+        .with_ages(lean_ctx::core::request_ledger::epoch_ms());
+    Json(serde_json::json!({ "status": "ok", "requests": snapshot }))
+}
+
+/// Persist queued observations and remove the published request snapshot
+/// (#2196, #2197). Blocking work, so it runs off the async workers.
+async fn finish_serving() {
+    let _ = tokio::task::spawn_blocking(|| {
+        lean_ctx::core::request_ledger::finish_serving(Duration::from_secs(5));
+    })
+    .await;
+}
+
 async fn v1_shutdown() -> impl IntoResponse {
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(100)).await;
+        // `process::exit` runs no destructors or exit hooks.
+        finish_serving().await;
         std::process::exit(0);
     });
     (StatusCode::OK, "shutting down\n")
@@ -388,6 +445,11 @@ struct ToolCallBody {
     /// never in the session of whichever project the daemon served last.
     #[serde(default)]
     project_root: Option<String>,
+    /// The calling session's `LEAN_CTX_RIGHTS_FILE` (process-v1 §9). Honoured
+    /// only on the local daemon socket: the call runs under that session's
+    /// rights, never under the daemon's own environment.
+    #[serde(default)]
+    rights_file: Option<String>,
     #[serde(default)]
     _workspace_id: Option<String>,
     #[serde(default)]
@@ -504,10 +566,21 @@ async fn v1_tool_call(
             }
         },
     };
+    if body.rights_file.is_some() && !state.local_ipc {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "rights_file_refused",
+            "only the local daemon socket names a session's rights file",
+        )
+        .into_response();
+    }
+    // Every forwarded call runs under the sender's rights; without a rights
+    // file the sender has no session profile (the Instance's rules apply).
+    let rights = lean_ctx::core::session_rights::from_file_arg(body.rights_file.as_deref());
     let engine = ContextEngine::from_server(server);
     match tokio::time::timeout(
         state.timeout,
-        engine.call_tool_value(&body.name, body.arguments),
+        engine.call_tool_value_with_rights(&body.name, body.arguments, rights),
     )
     .await
     {
@@ -1045,12 +1118,45 @@ fn build_router(
         cfg.mcp_http_config(),
     );
 
-    let state = AppState {
-        token: if require_auth {
-            cfg.effective_auth_token()
-        } else {
-            None
+    let token = if require_auth {
+        cfg.effective_auth_token()
+    } else {
+        None
+    };
+    let oauth_state = match (token.as_deref(), cfg.oauth_enabled()) {
+        (Some(owner), true) => match cfg.oauth_issuer_url() {
+            Ok(Some(issuer)) => {
+                let dir = cfg.oauth_state_dir.clone().or_else(|| {
+                    lean_ctx::core::data_dir::lean_ctx_data_dir()
+                        .ok()
+                        .map(|dir| dir.join("oauth"))
+                });
+                let store = dir.map(|dir| oauth::OAuthState::store_path(&dir, &issuer));
+                // An explicit --auth-token is fingerprinted: rotating it ends
+                // every grant approved with the old one. The loopback token
+                // generated per start keeps the grants across restarts.
+                let explicit = cfg.auth_token.as_deref().is_some_and(|t| !t.is_empty());
+                Some(Arc::new(oauth::OAuthState::open(
+                    issuer,
+                    owner.to_string(),
+                    store,
+                    explicit,
+                )))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::error!("OAuth not served: {error}");
+                None
+            }
         },
+        _ => None,
+    };
+    let oauth_routes = match &oauth_state {
+        Some(state) => oauth::router(state.clone()),
+        None => Router::new(),
+    };
+    let state = AppState {
+        token,
         a2a_signing_key: cfg.a2a_signing_key.clone(),
         a2a_recipient_id: cfg.a2a_recipient_id.clone(),
         a2a_tenant_id: cfg.a2a_tenant_id.clone(),
@@ -1078,6 +1184,7 @@ fn build_router(
             servers: tokio::sync::Mutex::new(Vec::new()),
             factory: Box::new(project_factory),
         }),
+        oauth: oauth_state,
     };
 
     let ocla = match (
@@ -1094,8 +1201,17 @@ fn build_router(
         _ => lean_ctx::core::ocla::wire_api::ocla_router(),
     };
 
+    // Local Service v1 (Local Read routes, live events): the daemon socket
+    // only — its 0600 mode is the guard; a TCP server never serves them.
+    let local_routes = if local_ipc {
+        local_service::router()
+    } else {
+        Router::new()
+    };
+
     Router::new()
         .route("/health", get(health))
+        .route("/v1/health", get(v1_health))
         .route(
             "/ocla/v1/delivery/scoped",
             axum::routing::post(scoped_delivery::execute),
@@ -1152,6 +1268,8 @@ fn build_router(
             axum::routing::post(kernel_api::reset_state),
         )
         .merge(ocla.with_state(()))
+        .merge(local_routes)
+        .merge(oauth_routes)
         .fallback_service(mcp_http)
         .layer(axum::extract::DefaultBodyLimit::max(cfg.max_body_bytes))
         .layer(middleware::from_fn_with_state(
@@ -1175,6 +1293,9 @@ pub async fn serve(cfg: HttpServerConfig) -> Result<()> {
     let receipt_authority =
         lean_ctx_server::server::native_receipts::load_configured_host_authority()
             .map_err(anyhow::Error::msg)?;
+    // Observations never block dispatch; the request ledger publishes for
+    // `lean-ctx doctor` and `/v1/health` (#2196, #2197).
+    lean_ctx::core::request_ledger::start_serving("http");
     // Apply the `LEAN_CTX_KERNEL_*` switches once, so kernel health
     // (`/v1/kernel/health`) reports the configuration this server runs with.
     lean_ctx::core::context_kernel::startup::initialize();
@@ -1182,6 +1303,13 @@ pub async fn serve(cfg: HttpServerConfig) -> Result<()> {
     // Surface any path-jail relaxation inherited from the launch env or config,
     // so a loosened boundary is never silent (GH security audit, finding 3).
     lean_ctx::core::pathjail::warn_if_relaxed();
+
+    // OAuth exposed without TLS, or a public consent page guarded only by
+    // the generated token, is never silent (ux16 review).
+    for warning in cfg.oauth_exposure_warnings() {
+        tracing::warn!("{warning}");
+        eprintln!("[lean-ctx] WARNING: {warning}");
+    }
 
     // Pre-warm the project indices in the background for this long-lived HTTP
     // server. The stdio path deliberately stays lazy — short-lived respawns must
@@ -1214,13 +1342,14 @@ pub async fn serve(cfg: HttpServerConfig) -> Result<()> {
         cfg.project_root.display()
     );
 
-    axum::serve(listener, app)
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
-        .context("http server")?;
-    Ok(())
+        .context("http server");
+    finish_serving().await;
+    served
 }
 
 /// Serve the daemon over a platform-independent IPC channel (UDS on Unix,
@@ -1230,14 +1359,17 @@ pub async fn serve_ipc(cfg: HttpServerConfig, addr: lean_ctx::ipc::DaemonAddr) -
     let receipt_authority =
         lean_ctx_server::server::native_receipts::load_configured_host_authority()
             .map_err(anyhow::Error::msg)?;
+    // Observations never block dispatch; the request ledger publishes for
+    // `lean-ctx doctor` (#2196, #2197).
+    lean_ctx::core::request_ledger::start_serving("daemon");
     lean_ctx::core::context_kernel::startup::initialize();
 
     lean_ctx::core::telemetry_send::spawn_daemon_telemetry();
     lean_ctx::core::context_admission::receipt_store::retention::maintain_at_startup();
-    // One Hive scheduler per machine (the daemon is the singleton).
-    lean_ctx_hive::scheduler::spawn(lean_ctx::core::config::Config::load().hive.clone());
-    // One Hive bus relay per machine, beside the scheduler.
-    lean_ctx_hive::bus::spawn(lean_ctx::core::config::Config::load().hive.clone());
+    // One Cloud scheduler per machine (the daemon is the singleton).
+    lean_ctx_cloud::scheduler::spawn(&lean_ctx::core::config::Config::load().cloud);
+    // One Cloud bus relay per machine, beside the scheduler.
+    lean_ctx_cloud::bus::spawn();
 
     match addr {
         #[cfg(unix)]
@@ -1251,13 +1383,14 @@ pub async fn serve_ipc(cfg: HttpServerConfig, addr: lean_ctx::ipc::DaemonAddr) -
                 cfg.project_root.display()
             );
 
-            axum::serve(listener, app.into_make_service())
+            let served = axum::serve(listener, app.into_make_service())
                 .with_graceful_shutdown(async move {
                     let _ = tokio::signal::ctrl_c().await;
                 })
                 .await
-                .context("ipc server")?;
-            Ok(())
+                .context("ipc server");
+            finish_serving().await;
+            served
         }
         #[cfg(windows)]
         lean_ctx::ipc::DaemonAddr::NamedPipe(ref name) => {
@@ -1270,13 +1403,14 @@ pub async fn serve_ipc(cfg: HttpServerConfig, addr: lean_ctx::ipc::DaemonAddr) -
                 cfg.project_root.display()
             );
 
-            axum::serve(listener, app.into_make_service())
+            let served = axum::serve(listener, app.into_make_service())
                 .with_graceful_shutdown(async move {
                     let _ = tokio::signal::ctrl_c().await;
                 })
                 .await
-                .context("ipc server")?;
-            Ok(())
+                .context("ipc server");
+            finish_serving().await;
+            served
         }
     }
 }

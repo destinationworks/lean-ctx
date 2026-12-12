@@ -26,6 +26,7 @@ pub(crate) fn integration_generic(
         lean_ctx::core::editor_registry::types::ConfigType::McpJson
         | lean_ctx::core::editor_registry::types::ConfigType::OmpMcp
         | lean_ctx::core::editor_registry::types::ConfigType::CodeWhale
+        | lean_ctx::core::editor_registry::types::ConfigType::MuseSettings
         | lean_ctx::core::editor_registry::types::ConfigType::CommandCode
         | lean_ctx::core::editor_registry::types::ConfigType::QoderSettings => {
             checks.push(check_mcp_json(&target.config_path, binary, data_dir));
@@ -79,6 +80,9 @@ pub(crate) fn integration_generic(
         lean_ctx::core::editor_registry::types::ConfigType::HermesYaml => {
             checks.push(check_hermes_yaml(&target.config_path, binary, data_dir));
         }
+        lean_ctx::core::editor_registry::types::ConfigType::GooseYaml => {
+            checks.push(check_goose_yaml(&target.config_path, binary));
+        }
         lean_ctx::core::editor_registry::types::ConfigType::GeminiSettings => {
             checks.push(check_mcp_json(&target.config_path, binary, data_dir));
             checks.push(check_gemini_trust_and_hooks(home, binary));
@@ -99,10 +103,10 @@ pub(crate) fn integration_generic(
         }
     }
 
-    if let Some(rules_path) = rules_path_for(target.name, home) {
+    let cfg = lean_ctx::core::config::Config::load();
+    if let Some(rules_path) = rules_path_for(target.name, home, cfg.rules_injection_effective()) {
         // #1596: honour rules_injection / rules_scope — an intentionally absent
         // rules file is not drift.
-        let cfg = lean_ctx::core::config::Config::load();
         checks.push(check_rules_file_for_policy(
             &rules_path,
             cfg.rules_injection_effective(),
@@ -302,8 +306,12 @@ fn integration_claude_governor(
     let settings_path =
         lean_ctx::core::editor_registry::claude_state_dir(home).join("settings.json");
     let settings = std::fs::read_to_string(&settings_path).unwrap_or_default();
-    let hooks_ok =
-        settings.contains(" hook govern\"") && settings.contains(" hook rewrite-enforce\"");
+    // Command lines, so the exec form (`command` + `args`) counts too.
+    let lines = lean_ctx::core::jsonc::parse_jsonc(&settings)
+        .map(|v| super::wiring::hook_command_lines(&v))
+        .unwrap_or_default();
+    let has_line = |action: &str| lines.lines().any(|l| l.trim_end().ends_with(action));
+    let hooks_ok = has_line(" hook govern") && has_line(" hook rewrite-enforce");
     let stale = stale_hook_binary(&settings, binary);
     let hooks = finalize_hook_check("Hooks", &settings_path, hooks_ok, stale);
     let claude_md = lean_ctx::core::editor_registry::claude_state_dir(home).join("CLAUDE.md");

@@ -31,7 +31,9 @@ pub struct HousekeepingReport {
 /// Run the pass at most once per UTC day. `None` when it already ran today or
 /// there is no session store.
 pub fn run_daily() -> Option<HousekeepingReport> {
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let today = lean_ctx_time::UtcDateTime::now()
+        .format("%Y-%m-%d")
+        .to_string();
     let marker = crate::core::paths::state_dir().ok()?.join(DAY_MARKER);
     if std::fs::read_to_string(&marker).is_ok_and(|day| day.trim() == today) {
         return None;
@@ -85,7 +87,6 @@ fn count_sessions(dir: &Path) -> usize {
 /// Remove `.<id>.save.lock` files whose `<id>.json` no longer exists. A lock
 /// that another process holds is kept; a held lock means a save is running.
 fn remove_orphan_locks(dir: &Path) -> usize {
-    use fs2::FileExt;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -106,7 +107,9 @@ fn remove_orphan_locks(dir: &Path) -> usize {
         let Ok(lock) = std::fs::OpenOptions::new().write(true).open(&path) else {
             continue;
         };
-        if lock.try_lock_exclusive().is_ok() && std::fs::remove_file(&path).is_ok() {
+        if let Ok(Some(_lock)) = crate::core::file_lock::FlockGuard::try_exclusive(lock)
+            && std::fs::remove_file(&path).is_ok()
+        {
             removed += 1;
         }
     }

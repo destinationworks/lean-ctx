@@ -10,11 +10,14 @@ use super::*;
 
 /// rmcp moves wire `_meta` into RequestContext before calling the handler.
 /// Retain the existing guarded dispatcher and progress-token readers as owners.
-fn restore_tool_meta(request: &mut CallToolRequestParams, transport_meta: &rmcp::model::Meta) {
+fn restore_tool_meta(
+    request: &mut CallToolRequestParams,
+    transport_meta: &rmcp::model::RequestMetaObject,
+) {
     if !transport_meta.is_empty() {
         request
             .meta
-            .get_or_insert_with(rmcp::model::Meta::new)
+            .get_or_insert_with(rmcp::model::RequestMetaObject::new)
             .extend(transport_meta.clone());
     }
 }
@@ -29,6 +32,10 @@ fn restore_tool_meta(request: &mut CallToolRequestParams, transport_meta: &rmcp:
 /// violation and drops the entire tool set ("connected, but no tools"). The
 /// `resources`/`prompts` surfaces stay client-gated so we never advertise a
 /// surface the connected client cannot use.
+///
+/// The MCP Tasks extension (SEP-2663) is always declared: it is negotiated per
+/// request, and only a request that declares it may receive a task handle for a
+/// `ctx_shell` background job (`shell_tasks`, GH #1722).
 fn server_capabilities(resources: bool, prompts: bool) -> ServerCapabilities {
     match (resources, prompts) {
         (true, true) => ServerCapabilities::builder()
@@ -37,21 +44,25 @@ fn server_capabilities(resources: bool, prompts: bool) -> ServerCapabilities {
             .enable_resources()
             .enable_resources_subscribe()
             .enable_prompts()
+            .enable_tasks()
             .build(),
         (true, false) => ServerCapabilities::builder()
             .enable_tools()
             .enable_tool_list_changed()
             .enable_resources()
             .enable_resources_subscribe()
+            .enable_tasks()
             .build(),
         (false, true) => ServerCapabilities::builder()
             .enable_tools()
             .enable_tool_list_changed()
             .enable_prompts()
+            .enable_tasks()
             .build(),
         (false, false) => ServerCapabilities::builder()
             .enable_tools()
             .enable_tool_list_changed()
+            .enable_tasks()
             .build(),
     }
 }
@@ -69,41 +80,36 @@ fn engine_server_info() -> Implementation {
         .with_website_url("https://leanctx.com")
 }
 
-impl ServerHandler for LeanCtxServer {
-    fn get_info(&self) -> ServerInfo {
-        let capabilities = server_capabilities(true, true);
-
-        let instructions = lean_ctx::instructions::build_instructions(CrpMode::effective());
-
-        InitializeResult::new(capabilities)
-            .with_server_info(engine_server_info())
-            .with_instructions(instructions)
-    }
-
-    async fn initialize(
+impl LeanCtxServer {
+    /// The client handshake: who connected, which roots and capabilities this
+    /// session uses. `initialize` runs it; a client on the stateless protocol
+    /// (2026-07-28, e.g. Claude Code >= 2.1.330) sends no `initialize`, so the
+    /// first request runs it from the client info in its `_meta` instead
+    /// (rc3-49: without it the session kept no project root and every store
+    /// was keyed by the empty root).
+    async fn apply_handshake(
         &self,
-        request: InitializeRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<InitializeResult, ErrorData> {
-        let name = request.client_info.name.clone();
+        name: &str,
+        version: &str,
+        has_roots: bool,
+        peer: rmcp::service::Peer<RoleServer>,
+    ) -> lean_ctx::core::client_capabilities::ClientMcpCapabilities {
         tracing::info!("MCP client connected: {:?}", name);
-        *self.client_name.write().await = name.clone();
-        *self.peer.write().await = Some(context.peer.clone());
+        *self.client_name.write().await = name.to_string();
+        *self.peer.write().await = Some(peer);
         // Attribute this connection's bus presence to its host, recorded
         // before any registration below reads it. A shared server serves
         // several clients from one process, so it names no single host.
         if self.session_mode != crate::tools::SessionMode::Shared {
-            lean_ctx::core::client_capabilities::record_handshake(
-                &name,
-                &request.client_info.version,
-            );
+            let handshake = lean_ctx::core::client_capabilities::record_handshake(name, version);
+            crate::server::client_sessions::started(&handshake.host);
         }
         // Per-agent savings attribution: a personal server serves exactly one
         // client, so its ledger events can carry that client's identity. The
         // shared (multi-client) mode keeps the process-level fallback.
         if self.session_mode != crate::tools::SessionMode::Shared {
             let bus_id = self.presence_agent_id.read().await.clone();
-            lean_ctx::core::agent_identity::set_session_attribution(&name, bus_id.as_deref());
+            lean_ctx::core::agent_identity::set_session_attribution(name, bus_id.as_deref());
         }
 
         if self.session_mode != crate::tools::SessionMode::Shared {
@@ -116,7 +122,6 @@ impl ServerHandler for LeanCtxServer {
             }
         }
 
-        let has_roots = request.capabilities.roots.is_some();
         self.has_client_roots
             .store(has_roots, std::sync::atomic::Ordering::Relaxed);
         if has_roots {
@@ -254,7 +259,7 @@ impl ServerHandler for LeanCtxServer {
         // ctx_read/ctx_shell/ctx_tree must not pay a full graph + BM25 scan.
         // See `index_orchestrator::ensure_warm_for_tool`, driven from dispatch.
 
-        let agent_name = name.clone();
+        let agent_name = name.to_string();
         // A shared session's clients register on its own root, not the
         // serving process's (AP04-G5).
         let agent_root = if process_roots_apply {
@@ -316,7 +321,7 @@ impl ServerHandler for LeanCtxServer {
                 // Enforce the on-disk budget: prune accumulated quarantined BM25
                 // indexes and cap the archive FTS DB (#2364). Silent (tracing
                 // only) so it never corrupts the MCP stdio protocol.
-                let _ = lean_ctx::core::storage_maintenance::run_quiet();
+                let _ = lean_ctx_ext::core::storage_maintenance::run_quiet();
             }
             drop(maintenance);
 
@@ -328,10 +333,17 @@ impl ServerHandler for LeanCtxServer {
 
                 // The active role is process-wide: a client of a shared server
                 // must not set it for every other client. Its own role is
-                // still remembered for its presence below.
+                // still remembered for its presence below. It is the
+                // permission role: `LEAN_CTX_ROLE` or the built-in role the
+                // client name suggests, never the bus name in
+                // `LEAN_CTX_AGENT_ROLE` (a worker label is no permission).
                 if process_roots_apply {
+                    let (permission_role, _) = resolve_session_role(
+                        &agent_name,
+                        lean_ctx::core::agents::declared_permission_role(),
+                    );
                     let _ =
-                        lean_ctx::core::roles::set_active_role_with_source(&effective_role, true);
+                        lean_ctx::core::roles::set_active_role_with_source(&permission_role, true);
                 }
                 // #1766: remember the resolved role so the fail-closed presence
                 // retry re-registers with it, not the `context-engine` placeholder.
@@ -361,7 +373,7 @@ impl ServerHandler for LeanCtxServer {
             }
         });
 
-        let client_caps = lean_ctx::core::client_capabilities::ClientMcpCapabilities::detect(&name);
+        let client_caps = lean_ctx::core::client_capabilities::ClientMcpCapabilities::detect(name);
         tracing::info!("Client capabilities: {}", client_caps.format_summary());
 
         {
@@ -385,9 +397,47 @@ impl ServerHandler for LeanCtxServer {
         }
 
         lean_ctx::core::client_capabilities::set_detected(&client_caps);
+        client_caps
+    }
 
+    /// Runs the handshake once for a stateless client, which never sends
+    /// `initialize`. A request on a protocol with `initialize` (a legacy
+    /// client probing `server/discover` before it falls back) and every
+    /// request after the handshake do nothing here.
+    pub(crate) async fn ensure_handshake(&self, context: &RequestContext<RoleServer>) {
+        if self.handshake.initialized() {
+            return;
+        }
+        let stateless = context
+            .meta
+            .protocol_version()
+            .is_some_and(|v| !v.has_initialize());
+        if !stateless {
+            return;
+        }
+        self.handshake
+            .get_or_init(|| async {
+                let (name, version) = context.meta.client_info().map_or_else(
+                    || ("unknown".to_string(), String::new()),
+                    |i| (i.name, i.version),
+                );
+                tracing::info!("No initialize from {name:?} — handshake from request metadata");
+                // A stateless client cannot answer a server-sent `roots/list`
+                // (has_roots = false); its project comes from the host env
+                // and the working directory.
+                self.apply_handshake(&name, &version, false, context.peer.clone())
+                    .await;
+            })
+            .await;
+    }
+
+    /// The handshake answer: capabilities and instructions for this client.
+    async fn handshake_result(
+        &self,
+        name: &str,
+        client_caps: &lean_ctx::core::client_capabilities::ClientMcpCapabilities,
+    ) -> InitializeResult {
         let session = self.session.read().await.clone();
-
         let capabilities = server_capabilities(client_caps.resources, client_caps.prompts);
 
         let result = InitializeResult::new(capabilities).with_server_info(engine_server_info());
@@ -402,22 +452,83 @@ impl ServerHandler for LeanCtxServer {
         // delivered over a different channel, so the central policy predicate
         // must govern this surface too.
         if suppress_initialize_instructions(client_caps.client_id.as_str()) {
-            Ok(result)
+            result
         } else {
             let instructions = lean_ctx::instructions::build_instructions_with_client_and_session(
                 CrpMode::effective(),
-                &name,
+                name,
                 &session,
             );
-            Ok(result.with_instructions(instructions))
+            result.with_instructions(instructions)
         }
+    }
+}
+
+impl ServerHandler for LeanCtxServer {
+    fn get_info(&self) -> ServerConfig {
+        let capabilities = server_capabilities(true, true);
+
+        let instructions = lean_ctx::instructions::build_instructions(CrpMode::effective());
+
+        InitializeResult::new(capabilities)
+            .with_server_info(engine_server_info())
+            .with_instructions(instructions)
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        // #2197: kept apart from tool completions in the request ledger.
+        let ledger_entry = lean_ctx::core::request_ledger::begin("initialize");
+        ledger_entry.stage(lean_ctx::core::request_ledger::Stage::Handler);
+        let name = request.client_info.name.clone();
+        let has_roots = request.capabilities.roots.is_some();
+        let client_caps = self
+            .apply_handshake(
+                &name,
+                &request.client_info.version,
+                has_roots,
+                context.peer.clone(),
+            )
+            .await;
+        // A later request must not run it again from its `_meta`.
+        let _ = self.handshake.set(());
+        let result = self.handshake_result(&name, &client_caps).await;
+        ledger_entry.finish(lean_ctx::core::request_ledger::Outcome::Completed);
+        Ok(result)
+    }
+
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::DiscoverResult, ErrorData> {
+        self.ensure_handshake(&context).await;
+        let name = self.client_name.read().await.clone();
+        let client_caps = lean_ctx::core::client_capabilities::ClientMcpCapabilities::detect(&name);
+        let info = self.handshake_result(&name, &client_caps).await;
+        Ok(rmcp::model::DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            info,
+        ))
+    }
+
+    /// Acknowledge `subscriptions/listen` (2026-07-28) with an empty filter
+    /// instead of -32601: the stream stays open and delivers nothing.
+    fn accepted_subscription_filter(
+        &self,
+        _requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(rmcp::model::SubscriptionFilter::new())
     }
 
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        self.ensure_handshake(&context).await;
         use crate::server::tool_visibility::CandidateSet;
         // Panic guard (mirrors call_tool): a panic while filtering the registry /
         // touching the dynamic-tools mutex must not kill the rmcp request task.
@@ -682,10 +793,10 @@ impl ServerHandler for LeanCtxServer {
         &self,
         request: rmcp::model::GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::GetPromptResult, ErrorData> {
+    ) -> Result<rmcp::model::GetPromptResponse, ErrorData> {
         let ledger = self.ledger.read().await;
         match prompts::get_prompt(&request, &ledger) {
-            Some(result) => Ok(result),
+            Some(result) => Ok(result.into()),
             None => Err(ErrorData::invalid_params(
                 format!("Unknown prompt: {}", request.name),
                 None,
@@ -706,19 +817,28 @@ impl ServerHandler for LeanCtxServer {
     async fn read_resource(
         &self,
         request: rmcp::model::ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::ReadResourceResult, rmcp::ErrorData> {
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
+        self.ensure_handshake(&context).await;
         let ledger = self.ledger.read().await;
         if let Some(contents) = resources::read_resource(&request.uri, &ledger) {
-            return Ok(rmcp::model::ReadResourceResult::new(contents));
+            return Ok(rmcp::model::ReadResourceResult::new(contents).into());
         }
 
         // GH #1418: agents sometimes call resources/read with file:// URIs
         // instead of ctx_read — serve the file directly rather than erroring.
+        // The session's own boundary, exactly as a ctx_read in it would see it
+        // (GHSA-836r-2hg2-j56w): no project root means no file outside the
+        // session's extra roots.
+        drop(ledger);
         let session = self.session.read().await;
-        let root = session.project_root.as_deref();
-        match file_resource::read_file_resource(&request.uri, root, &session.extra_roots) {
-            Ok(contents) => Ok(rmcp::model::ReadResourceResult::new(contents)),
+        match file_resource::read_file_resource(
+            &request.uri,
+            session.project_root.as_deref(),
+            session.shell_cwd.as_deref(),
+            &session.extra_roots,
+        ) {
+            Ok(contents) => Ok(rmcp::model::ReadResourceResult::new(contents).into()),
             Err(file_resource::FileResourceError::NotAFilePath) => {
                 Err(rmcp::ErrorData::resource_not_found(
                     resources::unknown_resource_message(&request.uri),
@@ -733,33 +853,41 @@ impl ServerHandler for LeanCtxServer {
         &self,
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         use std::panic::AssertUnwindSafe;
 
+        self.ensure_handshake(&context).await;
         // In flight until this call returns — the idle policy never releases
         // or exits under a running call.
         let _activity = crate::server::mcp_idle::begin_call();
+        // #2197: admitted until exactly one outcome is recorded; a future the
+        // client cancels drops this guard and counts as abandoned.
+        let ledger_entry =
+            lean_ctx::core::request_ledger::begin(&format!("tools/call:{}", request.name.as_ref()));
         restore_tool_meta(&mut request, &context.meta);
+        // GH #1722 / SEP-2663: only a request that declared the tasks
+        // extension may receive a task handle; every other client keeps the
+        // unchanged launch acknowledgement.
+        let task_eligible = context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks())
+            && crate::server::shell_tasks::is_task_candidate(&request);
 
         let progress_token = request
             .meta
             .as_ref()
-            .and_then(rmcp::model::Meta::get_progress_token);
-        if let Some(ref token) = progress_token {
-            let sender =
-                crate::server::progress::ProgressSender::new(context.peer.clone(), token.clone());
-            *self
-                .progress_sender
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
-        }
+            .and_then(rmcp::model::RequestMetaObject::get_progress_token);
+        // Scoped to this request only (see `REQUEST_PROGRESS`): progress never
+        // outlives its call or leaks into another one.
+        let progress = progress_token
+            .map(|token| crate::server::progress::ProgressSender::new(context.peer.clone(), token));
 
         let tool_name_for_panic = request.name.as_ref().to_string();
         let args_fp_for_panic = request
             .arguments
             .as_ref()
             .map(|a| {
-                lean_ctx::core::loop_detection::LoopDetector::fingerprint(
+                lean_ctx_ext::core::loop_detection::LoopDetector::fingerprint(
                     &serde_json::Value::Object(a.clone()),
                 )
             })
@@ -770,16 +898,31 @@ impl ServerHandler for LeanCtxServer {
         // The host's own id of this call, if it names one: noted with the
         // delivery so the proxy can tell which call these bytes answered.
         let host_call_id = crate::server::call_identity::host_call_id(request.meta.as_ref());
+        // Rights the shared daemon bound to this request in-process (§9);
+        // otherwise this process's own LEAN_CTX_RIGHTS_FILE.
+        let rights = context
+            .extensions
+            .get::<lean_ctx::core::session_rights::RequestRights>()
+            .map_or_else(lean_ctx::core::session_rights::current, |bound| {
+                bound.0.clone()
+            });
 
+        ledger_entry.stage(lean_ctx::core::request_ledger::Stage::Handler);
+        // The agent calls LeanCTX: this session is no "without a ctx call"
+        // session, also when the tool then panics or is cancelled.
+        crate::server::client_sessions::called();
         // #1781: scope the request's cancellation token for the whole dispatch
         // so a tool that waits on a child process can observe an abandoned call
         // instead of holding its blocking-pool slot until its own soft cap.
         let Ok(result) = AssertUnwindSafe(crate::server::tool_trait::REQUEST_CT.scope(
             ct.clone(),
-            Box::pin(crate::server::call_identity::scoped(
-                host_call_id,
-                self.call_tool_guarded(request),
-            )),
+            crate::server::tool_trait::REQUEST_PROGRESS.scope(
+                progress,
+                Box::pin(crate::server::call_identity::scoped(
+                    host_call_id,
+                    lean_ctx::core::session_rights::scope(rights, self.call_tool_guarded(request)),
+                )),
+            ),
         ))
         .catch_unwind()
         .await
@@ -788,6 +931,7 @@ impl ServerHandler for LeanCtxServer {
             // boundary inside a string, a parse error): the log line names
             // the event only (AP10-R4).
             tracing::error!("call_tool panicked (tool_panic)");
+            ledger_entry.stage(lean_ctx::core::request_ledger::Stage::Finalizing);
 
             if let Ok(mut detector) =
                 tokio::time::timeout(std::time::Duration::from_secs(1), loop_detector.write()).await
@@ -795,24 +939,69 @@ impl ServerHandler for LeanCtxServer {
                 detector.record_error_outcome(&tool_name_for_panic, &args_fp_for_panic);
             }
 
+            ledger_entry.finish(lean_ctx::core::request_ledger::Outcome::Errored);
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 "ERROR: lean-ctx internal error. The MCP server is still running. \
                  Please retry or use a different approach."
                     .to_string(),
-            )]));
+            )])
+            .into());
         };
+        ledger_entry.stage(lean_ctx::core::request_ledger::Stage::Finalizing);
         // #1265: If the client cancelled this request while the tool was
         // executing, drop the result instead of replying to a stale ID.
         if ct.is_cancelled() {
             tracing::warn!(
                 "tool '{tool_name_for_panic}' completed after client cancellation — dropping result"
             );
+            ledger_entry.finish(lean_ctx::core::request_ledger::Outcome::Abandoned);
             return Err(ErrorData::internal_error(
                 "request was cancelled by client",
                 None,
             ));
         }
-        result
+        ledger_entry.finish(match &result {
+            Ok(done) if done.is_error != Some(true) => {
+                lean_ctx::core::request_ledger::Outcome::Completed
+            }
+            _ => lean_ctx::core::request_ledger::Outcome::Errored,
+        });
+        if task_eligible
+            && let Ok(done) = &result
+            && let Some(task) = crate::server::shell_tasks::materialize(done)
+        {
+            return Ok(rmcp::model::CallToolResponse::Task(task));
+        }
+        result.map(Into::into)
+    }
+
+    async fn get_task(
+        &self,
+        request: rmcp::model::GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::GetTaskResult, ErrorData> {
+        self.ensure_handshake(&context).await;
+        let rights = crate::server::shell_tasks::request_rights(&context);
+        crate::server::shell_tasks::get(self, &request.task_id, rights).await
+    }
+
+    async fn update_task(
+        &self,
+        request: rmcp::model::UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.ensure_handshake(&context).await;
+        crate::server::shell_tasks::update(&request.task_id)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: rmcp::model::CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.ensure_handshake(&context).await;
+        let rights = crate::server::shell_tasks::request_rights(&context);
+        crate::server::shell_tasks::cancel(self, &request.task_id, rights).await
     }
 
     async fn on_roots_list_changed(
@@ -1165,14 +1354,14 @@ mod tests {
 
     #[test]
     fn host_task_scope_retains_wire_metadata_for_receipt_replay() {
-        use rmcp::model::{CallToolRequest, Meta};
+        use rmcp::model::{CallToolRequest, RequestMetaObject};
         let mut wire: CallToolRequest = serde_json::from_value(serde_json::json!({
             "method":"tools/call", "params":{"name":"ctx_read", "arguments":{},
                 "_meta":{"requestId":"wire-retry", "progressToken":19}}
         }))
         .unwrap();
         assert!(wire.params.meta.is_none());
-        let transported = wire.extensions.get::<Meta>().unwrap().clone();
+        let transported = wire.extensions.get::<RequestMetaObject>().unwrap().clone();
         restore_tool_meta(&mut wire.params, &transported);
         assert_eq!(
             wire.params.meta.as_ref().unwrap().0["requestId"],
@@ -1206,7 +1395,7 @@ mod tests {
         );
         assert_eq!(wire.params.meta.as_ref().unwrap().0["local-only"], true);
         let before = wire.params.meta.clone();
-        restore_tool_meta(&mut wire.params, &Meta::new());
+        restore_tool_meta(&mut wire.params, &RequestMetaObject::new());
         assert_eq!(wire.params.meta, before);
     }
 

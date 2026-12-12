@@ -40,6 +40,8 @@ struct Job {
     // text, never in it: storage admission, scrubbing and replacement do not
     // touch it, and every delivery puts it in front once.
     notice: Option<&'static str>,
+    /// The class the command's output is admitted with (pz21 §1.8).
+    class: lean_ctx::core::context_admission::origin::SourceClass,
     // One-shot raw results go only to foreground receivers that are still alive;
     // they are never included in JobState or a pollable snapshot.
     foreground_senders: Vec<mpsc::SyncSender<Arc<crate::server::execute::ShellExecution>>>,
@@ -191,6 +193,7 @@ fn start_inner_with_sender(
                 completeness: lean_ctx::core::context_admission::OutputCompleteness::complete(),
                 output_withheld: false,
                 notice: None,
+                class: lean_ctx::core::patterns::output_class(&command),
                 foreground_senders: output_sender.into_iter().collect(),
                 foreground_waiters: usize::from(foreground),
                 background_owned: !foreground,
@@ -397,7 +400,7 @@ pub(crate) fn run_foreground_or_detach_captured(
             }
         }
         if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            release_foreground(&id, true);
+            abandon_foreground(&id);
             return CapturedForegroundResult::Detached { job_id: id };
         }
         let now = Instant::now();
@@ -434,6 +437,32 @@ fn release_foreground(id: &str, detached: bool) {
     }
 }
 
+/// #2279: the request behind a foreground wait was cancelled. Its reply never
+/// reaches the client, so the job id it would carry is unreachable: a job that
+/// nobody else waits on or owns is stopped (its worker kills the process
+/// group) instead of running on unobserved until its lifetime ends. A job
+/// another call joined (#1876) or detached on purpose keeps running for them.
+fn abandon_foreground(id: &str) {
+    let mut jobs = JOBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(job) = jobs.get_mut(id) else {
+        return;
+    };
+    job.foreground_waiters = job.foreground_waiters.saturating_sub(1);
+    if job.foreground_waiters > 0 || job.background_owned {
+        return;
+    }
+    if matches!(job.state, JobState::Running { .. }) {
+        job.cancel.store(true, Ordering::Release);
+        // The worker still records the terminal state; the entry is then
+        // pruned like any finished background job.
+        job.background_owned = true;
+    } else {
+        jobs.remove(id);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn remove_for_test(id: &str) {
     JOBS.lock()
@@ -460,6 +489,8 @@ pub(crate) struct JobSnapshot {
     pub(crate) actual_exit_code: i32,
     /// The job's fixed notice, if it has one; not part of the state's text.
     pub(crate) notice: Option<&'static str>,
+    /// The class the command's output is admitted with (pz21 §1.8).
+    pub(crate) class: lean_ctx::core::context_admission::origin::SourceClass,
 }
 
 /// A running job exposes state only; terminal text was storage-admitted before
@@ -476,6 +507,7 @@ pub(crate) fn snapshot(id: &str) -> Option<JobSnapshot> {
         output_withheld: job.output_withheld,
         actual_exit_code: job.actual_exit_code,
         notice: job.notice,
+        class: job.class.clone(),
     })
 }
 
@@ -600,6 +632,7 @@ mod tests {
             completeness: lean_ctx::core::context_admission::OutputCompleteness::complete(),
             output_withheld: false,
             notice: None,
+            class: lean_ctx::core::context_admission::carrier::INSTANCE,
             foreground_senders: Vec::new(),
             foreground_waiters: 0,
             background_owned: true,
@@ -833,6 +866,7 @@ mod tests {
                     completeness: lean_ctx::core::context_admission::OutputCompleteness::complete(),
                     output_withheld: false,
                     notice: None,
+                    class: lean_ctx::core::context_admission::carrier::INSTANCE,
                     foreground_senders: Vec::new(),
                     foreground_waiters: 0,
                     background_owned: true,
@@ -857,6 +891,7 @@ mod tests {
                 completeness: lean_ctx::core::context_admission::OutputCompleteness::complete(),
                 output_withheld: false,
                 notice: None,
+                class: lean_ctx::core::context_admission::carrier::INSTANCE,
                 foreground_senders: Vec::new(),
                 foreground_waiters: 0,
                 background_owned: true,
@@ -893,6 +928,7 @@ mod tests {
                     completeness: lean_ctx::core::context_admission::OutputCompleteness::complete(),
                     output_withheld: false,
                     notice: None,
+                    class: lean_ctx::core::context_admission::carrier::INSTANCE,
                     foreground_senders: Vec::new(),
                     foreground_waiters: 0,
                     background_owned: true,
@@ -951,7 +987,7 @@ mod tests {
     }
 
     /// #1173: a `timeout_ms` far beyond the soft cap must NOT keep the command
-    /// in the foreground. Raising the cap past the MCP host's ~120s abort is
+    /// in the foreground. Raising the cap past the MCP host's call abort (~105–120s) is
     /// what stranded results behind an unresolvable task id; the caller must
     /// still get a real `shell_*` job id at the cap.
     #[test]
@@ -1034,6 +1070,117 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(5),
             "cancelled wait took {elapsed:?} against a one-minute cap — token not observed"
+        );
+    }
+
+    /// #2279: a cancelled request's reply never reaches the client, so the
+    /// job it would name is unreachable. A job nobody else waits on is
+    /// stopped, and with it the whole process group: a grandchild the command
+    /// put in the background is gone too, not left running until the lifetime.
+    #[test]
+    #[cfg(unix)]
+    fn cancelled_request_stops_its_unshared_job_and_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let command = format!("sleep 37 & echo $! > '{}'; wait", pidfile.display());
+        let token = tokio_util::sync::CancellationToken::new();
+        let canceller = {
+            let token = token.clone();
+            let pidfile = pidfile.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while std::time::Instant::now() < deadline {
+                    if std::fs::read_to_string(&pidfile).is_ok_and(|p| !p.trim().is_empty()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                token.cancel();
+            })
+        };
+        let started = std::time::Instant::now();
+        let result = run_foreground_or_detach(
+            command,
+            ".".to_string(),
+            std::collections::HashMap::default(),
+            Some(60_000),
+            Duration::from_mins(1),
+            None,
+            Some(&token),
+        );
+        canceller.join().unwrap();
+        let ForegroundResult::Detached { job_id } = result else {
+            panic!("a cancelled request returns without the command's result");
+        };
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("the command started its grandchild")
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while matches!(status(&job_id), Some(JobState::Running { .. }))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            matches!(status(&job_id), Some(JobState::Cancelled { .. })),
+            "the abandoned job must be stopped, not left running: {:?}",
+            status(&job_id)
+        );
+        // The killed grandchild may linger as a zombie until init reaps it;
+        // either way it no longer runs. Wait for it to vanish.
+        let alive = |pid: i32| {
+            // SAFETY: signal 0 only checks that the process exists.
+            unsafe { libc::kill(pid, 0) == 0 }
+        };
+        while alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !alive(pid),
+            "the grandchild {pid} outlived its cancelled call"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "cancellation took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #2279 / #1876: a job another caller owns keeps running when one of its
+    /// waiters' requests is cancelled.
+    #[test]
+    #[cfg_attr(windows, ignore)]
+    fn cancelled_request_leaves_a_shared_job_running() {
+        let command = "sleep 38".to_string();
+        let id = start(
+            command.clone(),
+            ".".to_string(),
+            std::collections::HashMap::default(),
+            Some(60_000),
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let result = run_foreground_or_detach(
+            command,
+            ".".to_string(),
+            std::collections::HashMap::default(),
+            Some(60_000),
+            Duration::from_mins(1),
+            None,
+            Some(&token),
+        );
+        let ForegroundResult::Detached { job_id } = result else {
+            panic!("a cancelled request detaches");
+        };
+        assert_eq!(job_id, id, "identical launches coalesce onto one job");
+        std::thread::sleep(Duration::from_millis(300));
+        let still = status(&id);
+        cancel(&id);
+        assert!(
+            matches!(still, Some(JobState::Running { .. })),
+            "the background owner's job must keep running: {still:?}"
         );
     }
 
@@ -1280,6 +1427,7 @@ mod tests {
                 completeness: lean_ctx::core::context_admission::OutputCompleteness::complete(),
                 output_withheld: false,
                 notice: None,
+                class: lean_ctx::core::context_admission::carrier::INSTANCE,
                 foreground_senders: Vec::new(),
                 foreground_waiters: 1,
                 background_owned: false,

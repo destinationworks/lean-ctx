@@ -2,7 +2,9 @@
 use std::path::Path;
 
 use lean_ctx::core::context_ir::{ContextIrV1, write_project_context_ir};
-use lean_ctx::core::context_proof::{ProofOptions, ProofSources, collect_v1, write_project_proof};
+use lean_ctx::core::context_proof::{
+    ProofOptions, ProofSources, collect_v1, proof_destination, write_project_proof,
+};
 
 pub fn handle_export(
     project_root: &str,
@@ -27,7 +29,9 @@ pub fn handle_export(
     let mut written_architecture_html: Option<String> = None;
     if write {
         let root = Path::new(project_root);
-        let ts = chrono::Utc::now().format("%Y-%m-%d_%H%M%S").to_string();
+        let ts = lean_ctx_time::UtcDateTime::now()
+            .format("%Y-%m-%d_%H%M%S")
+            .to_string();
         let default_proof_name = format!("context-proof-v1_{ts}.json");
         let ir_name = format!("context-ir-v1_{ts}.json");
         let architecture_json_name = format!("architecture-overview-v1_{ts}.json");
@@ -64,18 +68,15 @@ pub fn handle_export(
                 Some("json"),
             );
 
-            let proofs_dir = root.join(".lean-ctx").join("proofs");
-            std::fs::create_dir_all(&proofs_dir).map_err(|e| e.to_string())?;
-
-            let json_path = proofs_dir.join(&architecture_json_name);
             let json_redacted = lean_ctx::core::redaction::redact_text(&arch_json);
-            lean_ctx::config_io::write_atomic(&json_path, &json_redacted)?;
+            let json_path =
+                proof_destination(root, &architecture_json_name)?.write(&json_redacted)?;
             written_architecture_json = Some(json_path.to_string_lossy().to_string());
 
             let html = render_architecture_overview_html(&arch_json);
-            let html_path = proofs_dir.join(&architecture_html_name);
             let html_redacted = lean_ctx::core::redaction::redact_text(&html);
-            lean_ctx::config_io::write_atomic(&html_path, &html_redacted)?;
+            let html_path =
+                proof_destination(root, &architecture_html_name)?.write(&html_redacted)?;
             written_architecture_html = Some(html_path.to_string_lossy().to_string());
         }
     }

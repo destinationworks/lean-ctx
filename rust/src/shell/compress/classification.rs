@@ -47,13 +47,7 @@ pub(in crate::shell) fn is_excluded_command(command: &str, excluded: &[String]) 
         return true;
     }
 
-    if excluded.is_empty() {
-        return false;
-    }
-    excluded.iter().any(|excl| {
-        let excl_lower = excl.trim().to_lowercase();
-        cmd == excl_lower || cmd.starts_with(&format!("{excl_lower} "))
-    })
+    crate::shell::output_policy::is_user_excluded(command, excluded)
 }
 
 pub(super) fn is_search_output(command: &str) -> bool {

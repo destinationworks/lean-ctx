@@ -10,6 +10,8 @@ use lean_ctx::core::ocla::types::{
     AGENT_ENVELOPE_SCHEMA_VERSION, AgentEnvelope, AgentMessageRequest, OclaRequestContext,
 };
 
+#[path = "ctx_agent_claims.rs"]
+pub(crate) mod claims;
 #[path = "ctx_agent_control.rs"]
 mod control;
 #[path = "ctx_agent_lease.rs"]
@@ -44,6 +46,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "sync",
     "claim",
     "release",
+    "claims",
     "brief",
     "return",
     "export",
@@ -57,12 +60,56 @@ pub(crate) const ACTIONS: &[&str] = &[
     "lease_acquire",
     "lease_renew",
     "lease_release",
+    "plan_claims",
     "send",
     "reply",
     "inbox",
+    "ack",
 ];
 
-/// Arguments of the Hive message actions (`send`, `reply`, `inbox`).
+/// `ack`: answer a Cloud directive (a plan update or a changed team
+/// decision, contract §37). `accept`, or `refuse` with one of
+/// [`lean_ctx::core::agents::REFUSE_REASONS`]; `reason` stays on this
+/// machine, Cloud sees the state and the code only.
+pub fn handle_ack(
+    current_agent_id: Option<&str>,
+    directive_id: Option<&str>,
+    verdict: Option<&str>,
+    reason_code: Option<&str>,
+    reason: Option<&str>,
+) -> Result<String, String> {
+    use lean_ctx::core::agents::{DirectiveStore, Verdict};
+    let Some(agent_id) = current_agent_id else {
+        return Err("Error: agent must be registered first (use action=register)".to_string());
+    };
+    let Some(directive_id) = directive_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Err("Error: ack needs directive_id".to_string());
+    };
+    let Some(verdict) = verdict.and_then(Verdict::parse) else {
+        return Err("Error: ack needs verdict=accept or verdict=refuse".to_string());
+    };
+    let answered = DirectiveStore::mutate(|registry, store| {
+        store.ack(
+            registry,
+            agent_id,
+            directive_id,
+            verdict,
+            reason_code,
+            reason,
+        )
+    })
+    .map_err(|error| format!("Error: {error}"))?;
+    Ok(match answered.reason_code {
+        Some(code) => format!(
+            "Directive {directive_id}: refused ({code}). Cloud is told on the next relay pass."
+        ),
+        None => {
+            format!("Directive {directive_id}: accepted. Cloud is told on the next relay pass.")
+        }
+    })
+}
+
+/// Arguments of the Cloud message actions (`send`, `reply`, `inbox`).
 #[derive(Debug, Clone, Default)]
 pub struct MessageArgs {
     pub message_type: Option<String>,
@@ -87,15 +134,15 @@ impl MessageArgs {
 
 /// `send`: a typed message to the vault bus of the checkout. `reply`:
 /// answers a received message in its thread (type defaults to `answer`).
-/// `inbox`: the unread messages, Hive deliveries fenced as foreign data
-/// ([`lean_ctx_hive::bus::messages_v2`]).
+/// `inbox`: the unread messages, Cloud deliveries fenced as foreign data
+/// ([`lean_ctx_cloud::bus::messages_v2`]).
 pub fn handle_message(
     action: &str,
     args: &MessageArgs,
     project_root: &str,
     current_agent_id: Option<&str>,
 ) -> String {
-    use lean_ctx_hive::bus::messages_v2::{Extras, send};
+    use lean_ctx_cloud::bus::messages_v2::{Extras, send};
     let Some(agent) = current_agent_id else {
         return "Error: agent must be registered first (use action=register)".to_string();
     };
@@ -124,7 +171,7 @@ pub fn handle_message(
     };
     match send(project_root, agent, message_type, text, extras) {
         Ok(id) => format!(
-            "Queued [{}] {id}; the Hive relay sends it to the vault's agents",
+            "Queued [{}] {id}; the Cloud relay sends it to the vault's agents",
             message_type.unwrap_or("?")
         ),
         Err(error) => format!("Error: {error}"),
@@ -180,12 +227,34 @@ pub(crate) const READ_PAGE_BYTES: usize = 6_000;
 
 /// One unread message as `read` shows it.
 fn render_message(m: &ScratchpadEntry, project_root: &str) -> String {
-    let age = (chrono::Utc::now() - m.timestamp).num_minutes();
+    // A task notice reads plainly for people; its agent shows the exact
+    // `ctx_tasks` call from the notice's structured action (rc3-57).
+    // Invariant: `next:` is built ONLY from the task number and the known
+    // verbs (`TaskAction::call`), never from text, and only for the two
+    // task-notice senders (`TaskAction::of`).
+    let next = lean_ctx_cloud::bus::task_events::TaskAction::of(m)
+        .map(|action| format!("    next: {}\n", action.call()))
+        .unwrap_or_default();
+    format!("{}{next}", render_text(m, project_root))
+}
+
+/// The message itself as `read` shows it.
+fn render_text(m: &ScratchpadEntry, project_root: &str) -> String {
+    let age = (lean_ctx_time::UtcDateTime::now() - m.timestamp).num_minutes();
     // A new delivery: re-authorized under the current policy. One from
     // another instance carries its sender and kind inside the fence.
-    if lean_ctx_hive::bus::relay_v2::is_inbound(m) {
+    if lean_ctx_cloud::bus::relay_v2::is_inbound(m) {
+        // Text from another Instance: untrusted by origin (pz21 §1.1).
+        lean_ctx::core::context_admission::capture::note_origin(
+            &lean_ctx::core::context_admission::origin::SourceClass::External(
+                lean_ctx::core::context_admission::origin::InputOrigin::new(
+                    lean_ctx::core::context_admission::origin::InputKind::BusMessage,
+                    format!("cloud:{}", m.id),
+                ),
+            ),
+        );
         return format!(
-            "  [hive] ({age}m ago):\n{}\n",
+            "  [cloud] ({age}m ago):\n{}\n",
             m.served_message(Some(project_root))
         );
     }
@@ -235,8 +304,16 @@ pub fn read_messages_as(
         String::new()
     };
     // An MCP server older than the installed binary misses its fixes.
-    if own_process && let Some(note) = lean_ctx::core::binary_identity::replaced_note() {
+    if own_process && let Some(note) = lean_ctx_ext::core::binary_identity::replaced_note() {
         renewed.insert_str(0, &note);
+    }
+    // Unanswered directives stay on top until acked, read or not (§37).
+    if let Some(lines) = lean_ctx::core::agents::pending_lines(
+        &lean_ctx::core::agents::DirectiveStore::load(),
+        agent_id,
+    ) {
+        renewed.push_str(&lines);
+        renewed.push('\n');
     }
     if shown.is_empty() {
         return Ok(format!("{renewed}No new messages."));
@@ -322,7 +399,101 @@ pub fn handle_wait(
     )
 }
 
-/// A `ctx_agent` call. What Hive answered to this agent's earlier lease
+/// What `register` stores from the caller's `role` and `name`: `role` is a
+/// role id ([`lean_ctx::core::agents::role_id`]), `name` the display name
+/// (a bounded single line). Free text given as `role` is never stored as a
+/// role; it becomes the display name when no `name` is given. The warnings
+/// say what was not taken as asked.
+pub fn role_and_name(
+    role: Option<&str>,
+    name: Option<&str>,
+) -> (Option<String>, Option<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut display = None;
+    if let Some(raw) = name {
+        display = lean_ctx::core::activity::session_name(raw);
+        if display.is_none() {
+            warnings.push("warning: name ignored (1-128 characters, one line)".to_owned());
+        }
+    }
+    let role_id = role.and_then(lean_ctx::core::agents::role_id);
+    if let (Some(raw), None) = (role, &role_id) {
+        warnings.push(format!(
+            "warning: unknown_role: {:?} is not a role id (coder, reviewer, tester, …); \
+             pass a display name as name=",
+            raw.chars().take(64).collect::<String>()
+        ));
+        if display.is_none() {
+            display = lean_ctx::core::activity::session_name(raw);
+        }
+    }
+    (role_id, display, warnings)
+}
+
+/// `register`: register (or refresh) this process's presence with `role`
+/// and `name` and answer exactly what was stored. A re-register on the same
+/// presence takes over the new role and name.
+pub fn register(
+    agent_type: Option<&str>,
+    role: Option<&str>,
+    name: Option<&str>,
+    durable_identity_id: Option<&str>,
+    project_root: &str,
+) -> String {
+    let atype = agent_type.unwrap_or("unknown");
+    let (role, name, warnings) = role_and_name(role, name);
+    let stored = AgentRegistry::mutate_locked(|registry| {
+        registry.cleanup_stale(presence_ttl_hours());
+        let agent_id =
+            registry.register(atype, role.as_deref(), project_root, durable_identity_id)?;
+        if let Some(name) = &name {
+            registry.set_display_name(&agent_id, name);
+        }
+        let entry = registry.agents.iter().find(|a| a.agent_id == agent_id);
+        Ok((
+            agent_id.clone(),
+            entry.and_then(|a| a.role.clone()),
+            entry.and_then(|a| a.display_name.clone()),
+        ))
+    })
+    .and_then(|(_, stored)| stored);
+    match stored {
+        Ok((agent_id, role, name)) => {
+            // The relay announces the agent (and its role) now, not on its
+            // next tick: a claim right after register finds it.
+            lean_ctx_cloud::bus::presence::request_announce();
+            // Callers take the id from the text after the first ':'; the
+            // warnings and the note come after the stored values.
+            let mut text = format!(
+                "Agent registered: {agent_id} (type: {atype}, role: {}, name: {})",
+                role.as_deref().unwrap_or("none"),
+                name.as_deref().unwrap_or("none"),
+            );
+            for warning in warnings {
+                text.push('\n');
+                text.push_str(&warning);
+            }
+            if let Some(note) = lean_ctx_ext::core::binary_identity::replaced_note() {
+                text.push('\n');
+                text.push_str(note.trim_end());
+            }
+            text
+        }
+        Err(e) => format!("Registration failed: {e}"),
+    }
+}
+
+/// The Queen-network fields of a `post` (QN0): its kind (one of the
+/// fourteen Queen kinds, posted only by the registered Queen), the task it
+/// belongs to and its conversation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PostFields<'a> {
+    pub kind: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+    pub thread: Option<&'a str>,
+}
+
+/// A `ctx_agent` call. What Cloud answered to this agent's earlier lease
 /// requests (asked off the tool call) comes in front of the answer, except
 /// for `read`, whose answer is a delivery of its sources only.
 #[allow(clippy::too_many_arguments)]
@@ -345,8 +516,107 @@ pub fn handle(
     filename: Option<&str>,
     request_id: Option<&str>,
 ) -> String {
+    handle_with(
+        action,
+        agent_type,
+        role,
+        durable_identity_id,
+        project_root,
+        current_agent_id,
+        message,
+        category,
+        to_agent,
+        status,
+        privacy,
+        priority,
+        ttl_hours,
+        format,
+        write,
+        filename,
+        request_id,
+        PostFields::default(),
+    )
+}
+
+/// A post's Queen-network fields as the bus stores them: the task id and
+/// the entry metadata (kind, thread). Refused: an unknown kind (with the
+/// list), priority high or critical with a kind other than conflict,
+/// escalate or stop, a malformed task id or thread, and a kind from a sender
+/// that is no registered Queen (`not_queen`) or over its minute's budget
+/// (`rate_limited`), and any kind while the team policy for `project_root`
+/// turns the Orchestrator network off (`orchestrator_network_off`, QN2; the
+/// same refusal as the CLI bus).
+fn checked_post_fields(
+    registry: &AgentRegistry,
+    sender: &str,
+    project_root: &str,
+    post: PostFields<'_>,
+    priority: &MessagePriority,
+) -> Result<(Option<String>, std::collections::BTreeMap<String, String>), String> {
+    use lean_ctx_cloud::bus::queen_kinds::{self, QueenKind, SenderRefusal};
+    let kind = QueenKind::from_input(post.kind)?;
+    if let Some(task_id) = post.task_id {
+        queen_kinds::check_task_id(task_id)?;
+    }
+    if let Some(thread) = post.thread {
+        queen_kinds::check_thread(thread)?;
+    }
+    if let Some(kind) = kind
+        && matches!(priority, MessagePriority::High | MessagePriority::Critical)
+        && !kind.allows_high()
+    {
+        return Err(format!(
+            "priority high is only for kinds conflict, escalate and stop, not {}",
+            kind.as_str()
+        ));
+    }
+    // Every post counts against its sender's budget, as on the CLI; a
+    // kind also needs the registered Queen.
+    let now = lean_ctx_time::UtcDateTime::now().timestamp_millis();
+    queen_kinds::check_sender(registry, sender, kind, now).map_err(|refused| match refused {
+        SenderRefusal::NotQueen(why) | SenderRefusal::RateLimited(why) => why,
+    })?;
+    if kind.is_some()
+        && let Some(why) = lean_ctx::core::policy::cloud_orchestrator::network_refusal(Some(
+            std::path::Path::new(project_root),
+        ))
+    {
+        return Err(why);
+    }
+    let mut metadata = std::collections::BTreeMap::new();
+    if let Some(kind) = kind {
+        metadata.insert(queen_kinds::KIND_KEY.to_owned(), kind.as_str().to_owned());
+    }
+    if let Some(thread) = post.thread {
+        metadata.insert(queen_kinds::THREAD_KEY.to_owned(), thread.to_owned());
+    }
+    Ok((post.task_id.map(str::to_owned), metadata))
+}
+
+/// [`handle`] with a post's Queen-network fields.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_with(
+    action: &str,
+    agent_type: Option<&str>,
+    role: Option<&str>,
+    durable_identity_id: Option<&str>,
+    project_root: &str,
+    current_agent_id: Option<&str>,
+    message: Option<&str>,
+    category: Option<&str>,
+    to_agent: Option<&str>,
+    status: Option<&str>,
+    privacy: Option<&str>,
+    priority: Option<&str>,
+    ttl_hours: Option<u64>,
+    format: Option<&str>,
+    write: bool,
+    filename: Option<&str>,
+    request_id: Option<&str>,
+    post: PostFields<'_>,
+) -> String {
     let earlier = current_agent_id.filter(|_| action != "read").map(|agent| {
-        lean_ctx_hive::background::earlier(&lean_ctx_hive::bus::leases::caller(agent))
+        lean_ctx_cloud::background::earlier(&lean_ctx_cloud::bus::leases::caller(agent))
     });
     let answer = handle_action(
         action,
@@ -366,6 +636,7 @@ pub fn handle(
         write,
         filename,
         request_id,
+        post,
     );
     match earlier {
         Some(earlier) => earlier.present(answer),
@@ -392,6 +663,7 @@ fn handle_action(
     write: bool,
     filename: Option<&str>,
     request_id: Option<&str>,
+    post: PostFields<'_>,
 ) -> String {
     // The caller's text is admitted once, before any action stores, routes,
     // derives from or echoes it (post, handoff, status, diary, knowledge,
@@ -406,31 +678,7 @@ fn handle_action(
     };
     let message = admitted_message.as_deref();
     match action {
-        "register" => {
-            let atype = agent_type.unwrap_or("unknown");
-            match AgentRegistry::mutate_locked(|registry| {
-                registry.cleanup_stale(presence_ttl_hours());
-                registry.register(atype, role, project_root, durable_identity_id)
-            })
-            .and_then(|(_, agent_id)| agent_id)
-            {
-                Ok(agent_id) => {
-                    // The relay announces the agent (and its role) now, not
-                    // on its next tick: a claim right after register finds it.
-                    lean_ctx_hive::bus::presence::request_announce();
-                    // The note goes last: callers take the id from the
-                    // text after the first ':'.
-                    format!(
-                        "Agent registered: {agent_id} (type: {atype}, role: {}){}",
-                        role.unwrap_or("none"),
-                        lean_ctx::core::binary_identity::replaced_note()
-                            .map(|note| format!("\n{}", note.trim_end()))
-                            .unwrap_or_default()
-                    )
-                }
-                Err(e) => format!("Registration failed: {e}"),
-            }
-        }
+        "register" => register(agent_type, role, None, durable_identity_id, project_root),
 
         "list" => {
             let registry = match AgentRegistry::mutate_locked(|registry| {
@@ -453,26 +701,26 @@ fn handle_action(
 
             // V5.3: sessions are listed under the durable worker they attach
             // to; without an enrolled instance workers have no `wkr_` id.
-            let store = lean_ctx_hive::HiveStore::open().ok();
+            let store = lean_ctx_cloud::CloudStore::open().ok();
             let instance = store
                 .as_ref()
                 .and_then(|s| s.instance().ok().flatten())
                 .map(|record| record.instance_id);
             let book = match (&store, &instance) {
                 (Some(store), Some(id)) => {
-                    lean_ctx_hive::workers::attach::list(store, id).unwrap_or_default()
+                    lean_ctx_cloud::workers::attach::list(store, id).unwrap_or_default()
                 }
                 _ => Vec::new(),
             };
-            let mut roster = lean_ctx_hive::workers::roster::render(
+            let mut roster = lean_ctx_cloud::workers::roster::render(
                 &agents,
                 instance.as_deref().map(|id| (id, book.as_slice())),
-                chrono::Utc::now(),
+                lean_ctx_time::UtcDateTime::now(),
             );
             if let Some(store) = &store {
-                roster.push_str(&lean_ctx_hive::bus::presence::render_remote(
+                roster.push_str(&lean_ctx_cloud::bus::presence::render_remote(
                     store.data_dir(),
-                    chrono::Utc::now(),
+                    lean_ctx_time::UtcDateTime::now(),
                 ));
             }
             roster.push_str(&sessions);
@@ -491,6 +739,40 @@ fn handle_action(
             if msg_privacy == PrivacyLevel::Private && to_agent.is_none() {
                 return "Error: private messages require to_agent".to_string();
             }
+            let registry = AgentRegistry::load_or_create();
+            // `queen` reaches the registered Queen (QN0), never an agent that
+            // only took the role name.
+            let to_agent = match to_agent
+                .map(|t| lean_ctx_cloud::bus::queen_kinds::resolve_to(&registry, t))
+                .transpose()
+            {
+                Ok(to) => to,
+                Err(refused) => return format!("Error: not posted: {refused}"),
+            };
+            let to_agent = to_agent.as_deref();
+            let (task_id, metadata) =
+                match checked_post_fields(&registry, from, project_root, post, &msg_priority) {
+                    Ok(fields) => fields,
+                    Err(refused) => return format!("Error: not posted: {refused}"),
+                };
+            // No approval in a person's name (refused), and only the
+            // registered Queen appears as the Queen (process v1 §7): another
+            // sender is refused (`enforce`) or marked for its receivers (`warn`).
+            let msg = {
+                // The sender among the active presences; a question, offer or
+                // handoff that passes on a refused action is refused too.
+                match lean_ctx_cloud::bus::person_rules::check_local_post(
+                    &registry,
+                    current_agent_id,
+                    cat,
+                    to_agent,
+                    msg,
+                ) {
+                    Ok(text) => text,
+                    Err(refused) => return format!("Error: not posted: {refused}"),
+                }
+            };
+            let msg = msg.as_str();
             let request = AgentMessageRequest {
                 project_root: project_root.to_string(),
                 from_agent_id: from.to_string(),
@@ -501,6 +783,8 @@ fn handle_action(
                 priority: msg_priority,
                 ttl_hours,
                 request_id: request_id.map(str::to_string),
+                task_id,
+                metadata,
             };
             match OclaRegistry::global().agent_gateway.route_message(&request) {
                 Ok(msg_id) => {
@@ -523,7 +807,7 @@ fn handle_action(
             Ok(text) | Err(text) => text,
         },
 
-        // Hive agent messages (I1). This entry point has no `type`/`reply_to`
+        // Cloud agent messages (I1). This entry point has no `type`/`reply_to`
         // arguments: `category` carries the type; the registered tool passes all.
         "send" => handle_message(
             "send",
@@ -560,18 +844,42 @@ fn handle_action(
             let status_msg = message;
 
             match AgentRegistry::mutate_locked(|registry| {
-                registry.set_status(agent_id, new_status.clone(), status_msg)
+                registry.set_status_by_agent(agent_id, new_status.clone(), status_msg)
             })
             .and_then(|(_, result)| result)
             {
-                Ok(()) => format!(
-                    "Status updated: {} → {}{}",
-                    agent_id,
-                    new_status,
-                    status_msg.map(|m| format!(" ({m})")).unwrap_or_default()
-                ),
+                Ok(()) => {
+                    // A finished agent edits no more: its unit claims go.
+                    let released = if matches!(new_status, AgentStatus::Finished) {
+                        lean_ctx_ext::core::unit_claims::release_agent(agent_id)
+                    } else {
+                        0
+                    };
+                    format!(
+                        "Status updated: {} → {}{}{}",
+                        agent_id,
+                        new_status,
+                        status_msg.map(|m| format!(" ({m})")).unwrap_or_default(),
+                        if released > 0 {
+                            format!("; released {released} unit claim(s)")
+                        } else {
+                            String::new()
+                        }
+                    )
+                }
                 Err(e) => format!("Status update rejected: {e}"),
             }
+        }
+
+        // Every unit claim of the repository (edit-made, `claim units=[…]`,
+        // path leases) and the overlaps between agents.
+        "claims" => claims::handle_claims(project_root, current_agent_id),
+
+        "plan_claims" => {
+            let holder = current_agent_id
+                .map(str::to_string)
+                .unwrap_or_else(crate::tools::claims_gate::process_agent);
+            claims::plan(project_root, &holder, message)
         }
 
         "info" => {
@@ -599,23 +907,23 @@ fn handle_action(
             let summary = message.unwrap_or("(no summary provided)");
             let scratchpad_ttl = scratchpad_default_ttl_hours();
             // A worker of another machine (`wkr_…`, as `ctx_agent list`
-            // shows it): the handoff is a typed message through Hive, which
+            // shows it): the handoff is a typed message through Cloud, which
             // that worker answers (accept or decline). Any other target is
             // an agent on this machine.
             if target.starts_with("wkr_") {
-                use lean_ctx_hive::bus::messages_v2::{Extras, send};
+                use lean_ctx_cloud::bus::messages_v2::{Extras, send};
                 let extras = Extras {
                     to_worker: Some(target),
                     ..Extras::default()
                 };
                 return match send(project_root, from, Some("handoff"), summary, extras) {
                     Ok(id) => {
-                        let waiting = format!("handoff to {target} offered through Hive");
+                        let waiting = format!("handoff to {target} offered through the Cloud");
                         let _ = AgentRegistry::mutate_locked(|registry| {
                             registry.set_status(from, AgentStatus::Idle, Some(&waiting))
                         });
                         format!(
-                            "Handoff offered (hive): {from} → {target} message={id}; \
+                            "Handoff offered (cloud): {from} → {target} message={id}; \
                              {target} answers it (accept or decline)\nSummary: {summary}"
                         )
                     }
@@ -731,9 +1039,10 @@ fn handle_action(
                 return "No knowledge stored for this project yet — a briefing pack needs facts. Use ctx_knowledge(action=\"remember\") first.".to_string();
             };
             // The pack builder leaves out facts that may not be delivered now.
-            let pack =
-                lean_ctx::core::subagent_contract::build_briefing_pack(&knowledge, task, budget);
-            match lean_ctx::core::subagent_contract::serialize_pack(&pack) {
+            let pack = lean_ctx_ext::core::subagent_contract::build_briefing_pack(
+                &knowledge, task, budget,
+            );
+            match lean_ctx_ext::core::subagent_contract::serialize_pack(&pack) {
                 Ok(json) => json,
                 Err(e) => format!("Error: {e}"),
             }
@@ -746,7 +1055,8 @@ fn handle_action(
             let Some(report) = message else {
                 return "Error: message (the sub-agent report) is required for return".to_string();
             };
-            let (facts, rejected) = lean_ctx::core::subagent_contract::parse_return_lines(report);
+            let (facts, rejected) =
+                lean_ctx_ext::core::subagent_contract::parse_return_lines(report);
             if facts.is_empty() {
                 return format!(
                     "No contract-formatted lines found ({} rejected). Expected 'category/key: value' per line.",
@@ -840,7 +1150,7 @@ fn handle_action(
             out.push_str(&format!("  Active agents: {}\n", agents.len()));
             for a in &agents {
                 let role = a.role.as_deref().unwrap_or("-");
-                let age = (chrono::Utc::now() - a.last_active).num_minutes();
+                let age = (lean_ctx_time::UtcDateTime::now() - a.last_active).num_minutes();
                 out.push_str(&format!(
                     "    {} [{}] role={} ({}m ago)\n",
                     a.agent_id, a.agent_type, role, age
@@ -969,7 +1279,7 @@ fn handle_action(
                 && !lean_ctx::core::redaction::redaction_enabled_for_active_role();
             let should_redact = !allow_full;
 
-            let now = chrono::Utc::now();
+            let now = lean_ctx_time::UtcDateTime::now();
             let mut registry = AgentRegistry::load_or_create();
             registry.cleanup_stale(presence_ttl_hours());
 
@@ -1014,7 +1324,7 @@ fn handle_action(
                         .map(|(k, v)| (k.clone(), maybe_redact(v, should_redact)))
                         .collect(),
                     timestamp: m.timestamp.to_rfc3339(),
-                    expires_at: m.expires_at.map(|t| t.to_rfc3339()),
+                    expires_at: m.expires_at.map(lean_ctx_time::UtcDateTime::to_rfc3339),
                     read_by_count: m.read_by.len(),
                 })
                 .collect();
@@ -1097,28 +1407,15 @@ fn handle_action(
             let json = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
 
             if write {
-                let proofs_dir = std::path::Path::new(project_root)
-                    .join(".lean-ctx")
-                    .join("proofs");
-                if let Err(e) = std::fs::create_dir_all(&proofs_dir) {
-                    return format!("Error: create proofs dir: {e}");
-                }
-
-                let name = if let Some(f) = filename {
-                    let p = std::path::Path::new(f);
-                    if p.components().count() != 1 {
-                        return "Error: filename must be a plain file name (no directories)"
-                            .to_string();
-                    }
-                    f.to_string()
-                } else {
-                    format!("a2a-snapshot-v1_{}.json", now.format("%Y%m%d_%H%M%S"))
-                };
-
-                let out_path = proofs_dir.join(name);
-                if let Err(e) = std::fs::write(&out_path, &json) {
-                    return format!("Error: write snapshot: {e}");
-                }
+                let name = filename.map_or_else(
+                    || format!("a2a-snapshot-v1_{}.json", now.format("%Y%m%d_%H%M%S")),
+                    str::to_string,
+                );
+                let out_path =
+                    match write_a2a_snapshot(std::path::Path::new(project_root), &name, &json) {
+                        Ok(path) => path,
+                        Err(e) => return format!("Error: write snapshot: {e}"),
+                    };
 
                 return format!(
                     "A2A snapshot exported: {}\n  agents: {}\n  messages: {}\n  tasks: {}",
@@ -1177,7 +1474,7 @@ fn handle_action(
                 }
                 let mut out = format!("Agent Diaries ({}):\n", diaries.len());
                 for (id, count, updated) in &diaries {
-                    let age = (chrono::Utc::now() - *updated).num_minutes();
+                    let age = (lean_ctx_time::UtcDateTime::now() - *updated).num_minutes();
                     out.push_str(&format!("  {id}: {count} entries ({age}m ago)\n"));
                 }
                 return out;
@@ -1195,7 +1492,7 @@ fn handle_action(
             }
             let mut out = format!("Agent Diaries ({}):\n", diaries.len());
             for (id, count, updated) in &diaries {
-                let age = (chrono::Utc::now() - *updated).num_minutes();
+                let age = (lean_ctx_time::UtcDateTime::now() - *updated).num_minutes();
                 out.push_str(&format!("  {id}: {count} entries ({age}m ago)\n"));
             }
             out
@@ -1249,7 +1546,7 @@ fn handle_action(
             }
             let mut out = format!("Received {} facts:\n", facts.len());
             for f in &facts {
-                let age = (chrono::Utc::now() - f.timestamp).num_minutes();
+                let age = (lean_ctx_time::UtcDateTime::now() - f.timestamp).num_minutes();
                 out.push_str(&format!(
                     "  [{}] {} (from {}, {}m ago)\n",
                     f.category, f.text, f.from_agent, age
@@ -1316,8 +1613,26 @@ fn handle_action(
             _ttl_hours,
         ),
 
+        // This entry point has no `directive_id`/`verdict`/`reason_code`:
+        // `message` carries the directive id, `category` the verdict and
+        // `status` the reason code; the registered tool passes all.
+        "ack" => match handle_ack(current_agent_id, message, category, status, None) {
+            Ok(text) | Err(text) => text,
+        },
+
         _ => format!("Unknown action: {action}. Use: {}", ACTIONS.join(", ")),
     }
+}
+
+/// Write an exported A2A snapshot to `<project>/.lean-ctx/proofs/<name>` through
+/// the shared proof destination: a plain file name only, and no symlinked
+/// `.lean-ctx`, `proofs` or target file.
+fn write_a2a_snapshot(
+    project_root: &std::path::Path,
+    name: &str,
+    json: &str,
+) -> Result<std::path::PathBuf, String> {
+    lean_ctx::core::context_proof::proof_destination(project_root, name)?.write(json)
 }
 
 #[cfg(test)]

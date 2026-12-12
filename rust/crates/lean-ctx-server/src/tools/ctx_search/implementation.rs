@@ -10,8 +10,8 @@ use regex::RegexBuilder;
 
 use crate::tools::CrpMode;
 use lean_ctx::core::protocol;
-use lean_ctx::core::symbol_map::{self, SymbolMap};
 use lean_ctx::core::tokens::count_tokens;
+use lean_ctx_ext::core::symbol_map::{self, SymbolMap};
 
 pub(crate) use lean_ctx::core::search_walk::{
     MAX_FILE_SIZE, MAX_WALK_DEPTH, is_binary_ext, is_generated_file,
@@ -362,11 +362,11 @@ fn search_compiled_pattern(
                 }
             }
 
-            if !allow_secret_paths {
-                if let Some(reason) = lean_ctx::core::io_boundary::is_secret_like(path) {
-                    skipped_boundary_files.push((filter_rel(path, root).into_owned(), reason));
-                    continue;
-                }
+            if let Some(reason) =
+                lean_ctx::core::io_boundary::withheld_secret(path, allow_secret_paths)
+            {
+                skipped_boundary_files.push((filter_rel(path, root).into_owned(), reason));
+                continue;
             }
 
             // Size / regular-file filtering happens once in the shared read loop
@@ -384,6 +384,37 @@ fn search_compiled_pattern(
             let rel_str = filter_rel(path, root);
             !exclude_patterns.iter().any(|p| p.matches(&rel_str))
         });
+    }
+
+    // ent2-3: the Cloud policy's readable roots and never-send patterns apply
+    // to every file the scan would read, from either collection path; a policy
+    // that cannot be trusted refuses the search (fail closed).
+    match lean_ctx::core::io_boundary::cloud_io_rules(None) {
+        Ok(None) => {}
+        Ok(Some(rules)) => {
+            files.retain(|path| match rules.refusal(path) {
+                None => true,
+                Some(refusal) => {
+                    let reason = match refusal {
+                        lean_ctx::core::policy::cloud_io::Refusal::OutsideRoots => {
+                            "outside the Cloud readable roots"
+                        }
+                        lean_ctx::core::policy::cloud_io::Refusal::NeverSend(_) => {
+                            "Cloud never_send"
+                        }
+                    };
+                    skipped_boundary_files.push((filter_rel(path, root).into_owned(), reason));
+                    false
+                }
+            });
+            skipped_boundary_files.sort_unstable();
+        }
+        Err(e) => {
+            return SearchOutcome::error(format!(
+                "ERROR: [I/O BOUNDARY] search refused: {e}; reads stay refused until a valid \
+                 Cloud policy is installed."
+            ));
+        }
     }
 
     // Deterministic search: stable file ordering makes max_results truncation reproducible.
@@ -506,7 +537,7 @@ fn search_compiled_pattern(
             // Search matches only ever come from admitted text: a masked value
             // cannot be found, and a withheld or restricted source is skipped
             // without disclosing it (G5).
-            let Some(text) = admission.admit(&text, path) else {
+            let Some(text) = admission.admit(&text, path, None) else {
                 files_withheld += 1;
                 continue;
             };
@@ -570,7 +601,7 @@ fn search_compiled_pattern(
                     matches.push(format!(
                         "{short_path}:{}:{} {}{}",
                         i + 1,
-                        lean_ctx::core::anchor::line_hash(line),
+                        lean_ctx_ext::core::anchor::line_hash(line),
                         shown,
                         tag
                     ));

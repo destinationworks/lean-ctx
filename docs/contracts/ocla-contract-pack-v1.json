@@ -30,11 +30,11 @@
     },
     {
       "path": "docs/contracts/README.md",
-      "sha256": "e7012341f0448efe8570ed93d20772558f0245566b333b962f9dfabc1c1ff08a"
+      "sha256": "48630ecf75dc89c736a3a5fc04a19ef65e2cea59cc78ef6637c1018e942861e5"
     },
     {
       "path": "docs/contracts/capabilities-contract-v1.md",
-      "sha256": "48c5658df7c4c8023fb20a1898777e13658bb6bad9f049e0820fc30652d0097d"
+      "sha256": "0981f5f945638249d0ada949a7288a5ea4e75f4d3e9df4659385e29c343578c8"
     },
     {
       "path": "docs/contracts/certification-levels-v1.md",

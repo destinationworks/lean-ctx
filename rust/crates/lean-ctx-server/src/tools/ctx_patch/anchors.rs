@@ -2,7 +2,7 @@
 //! Anchored-edit operations: the `AnchorOp` vocabulary, JSON parsing and the
 //! per-anchor staleness check (epic #1008).
 //!
-//! An *anchor* is `(line, hash)` where `hash` is [`lean_ctx::core::anchor::line_hash`]
+//! An *anchor* is `(line, hash)` where `hash` is [`lean_ctx_ext::core::anchor::line_hash`]
 //! of the line the model was shown by `ctx_read(mode="anchored")`. The edit side
 //! re-derives the hash from the *current* file and rejects the op if it drifted —
 //! so the model never has to reproduce the old text, only reference it.
@@ -41,9 +41,10 @@ pub enum AnchorOp {
         end_line: usize,
         end_hash: String,
     },
-    /// Create a NEW file with `new_text` as its content. No anchors — the file
-    /// must not exist yet (strict, unlike `ctx_edit create=true` which
-    /// overwrites). Handled before the preimage read; cannot be mixed with
+    /// Create a file with `new_text` as its content. No anchors — the file
+    /// must not exist yet or be an empty regular file (strict, unlike
+    /// `ctx_edit create=true` which overwrites). Handled before the preimage
+    /// read; cannot be mixed with
     /// anchored ops in one call (a batch shares a single existing preimage).
     Create { new_text: String },
 }

@@ -54,11 +54,14 @@ pub(crate) fn resolve_data_dir() -> Result<PathBuf, String> {
 /// Unit-test executables of the crates above the engine.
 #[cfg(all(not(test), feature = "test-support"))]
 const UNIT_TEST_HARNESSES: &[&str] = &[
+    "lean_ctx_apps-",
+    "lean_ctx_ext-",
     "lean_ctx_cli-",
     "lean_ctx_hooks-",
-    "lean_ctx_hive-",
+    "lean_ctx_cloud-",
     "lean_ctx_proxy-",
     "lean_ctx_server-",
+    "lean_ctx_shell_policy-",
 ];
 
 /// Whether this process is a test harness that must stay inside the
@@ -207,11 +210,12 @@ pub fn all_data_dirs_with_stats() -> Vec<PathBuf> {
     dirs
 }
 
+/// Restricts the directory at `path` to its owner (0700). Runs on every data
+/// dir lookup, so it chmods only when the mode differs (GH #2227).
 #[cfg(unix)]
 pub(crate) fn ensure_dir_permissions(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
     if path.is_dir() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        let _ = lean_ctx_fs::atomic_fs::restrict_to_owner(path);
     }
 }
 
@@ -268,8 +272,20 @@ impl Drop for IsolatedDataDir {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn isolated_data_dir() -> IsolatedDataDir {
+    isolated_data_dir_with(|_| {})
+}
+
+/// [`isolated_data_dir`] whose directory `prepare` fills before the env
+/// points at it. A test that holds the env lock still shares the process env
+/// with tests that do not take it; one of those that loads the config while
+/// the isolated directory is empty treats it as a fresh install and writes
+/// first-run state there (the legacy telemetry reset marker, for one). Files
+/// written here exist before any other thread can resolve the directory.
+#[cfg(any(test, feature = "test-support"))]
+pub fn isolated_data_dir_with(prepare: impl FnOnce(&std::path::Path)) -> IsolatedDataDir {
     let guard = test_env_lock();
     let tmp = tempfile::tempdir().expect("tempdir for isolated data dir");
+    prepare(tmp.path());
     for var in ISOLATED_ENV_VARS {
         crate::test_env::set_var(var, tmp.path());
     }

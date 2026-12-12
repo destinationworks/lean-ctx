@@ -40,8 +40,8 @@ impl McpTool for CtxShellTool {
                     "command": { "type": "string", "description": "Shell command" },
                     "raw": { "type": "boolean", "description": "Exact bytes; only for diffs to apply, hashes, encoded output" },
                     "inline": { "type": "boolean", "description": "Verbatim up to archive.inline_max_bytes, else archived" },
-                    "cwd": { "type": "string", "description": "Working dir (persists across calls)" },
-                    "timeout_ms": { "type": "integer", "description": "Job lifetime in ms (max 3600000) — NOT the inline wait. A command still running at the ~110s foreground cap detaches to a pollable shell_* job and keeps running up to timeout_ms. Overridden by LEAN_CTX_SHELL_TIMEOUT_MS." },
+                    "cwd": { "type": "string", "description": "Working dir for this call only (not remembered; never moves the base of relative ctx_read/ctx_patch paths)" },
+                    "timeout_ms": { "type": "integer", "description": "Job lifetime in ms (max 3600000) — NOT the inline wait. A command still running at the ~90s foreground cap detaches to a pollable shell_* job and keeps running up to timeout_ms. Overridden by LEAN_CTX_SHELL_TIMEOUT_MS." },
                     "env": { "type": "object", "description": "Extra env vars", "additionalProperties": { "type": "string" } },
                     "run_in_background": { "type": "boolean", "description": "Detach immediately and return a job id. The command keeps timeout_ms (default here: the 1 h ceiling); poll or cancel with background_action and job_id." },
                     "background_action": { "type": "string", "enum": ["status", "cancel"], "description": "Inspect or cancel a background ctx_shell job; terminal status may include archiveId. Evicted/expired jobs return a structured lookup error." },
@@ -103,7 +103,6 @@ impl McpTool for CtxShellTool {
         // two answers drift, and a guard that judged a directory the command
         // never ran in is exactly the bug #1811 reports.
         let explicit_cwd = get_str(args, "cwd");
-        let had_explicit_cwd = explicit_cwd.is_some();
         // Without a session (one-shot CLI contexts) the run directory cannot be
         // resolved here. That is not an error yet — the cat-redirect below never
         // needs one — so the guard is simply told nothing and keeps its stricter
@@ -120,6 +119,13 @@ impl McpTool for CtxShellTool {
             })?),
             None => None,
         };
+        // pz21 §1.8: output from outside the repository is `tool_output`;
+        // a download also names the file it wrote.
+        note_tool_output(
+            &command,
+            resolved_cwd.as_ref().map(|(cwd, _)| cwd.as_str()),
+            &ctx.project_root,
+        );
 
         // The write-doctrine check (no `>`, `tee`, heredoc-to-file, curl -o, …)
         // is an MCP-payload-safety convention, not a security boundary, so it is
@@ -151,9 +157,28 @@ impl McpTool for CtxShellTool {
             });
         }
 
-        if let Some((lang, code, remainder)) = detect_heredoc_reroute(&command) {
-            return tokio::task::block_in_place(|| {
-                handle_interpreter_heredoc_reroute(args, ctx, &lang, &code, remainder)
+        // The session's rights profile (process-v1 §9): every write the command
+        // line names stays in the role's write scope, never a locked path.
+        let rights_cwd = resolved_cwd
+            .as_ref()
+            .map_or_else(|| ctx.project_root.clone(), |(cwd, _)| cwd.clone());
+        // The `env` argument sets variables on the child, so the rights check
+        // sees its keys too (a namespace or command-valued variable there is
+        // refused just like the inline `KEY=value` form).
+        let env_keys: Vec<&str> = args
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|obj| obj.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        if let Err(reason) = lean_ctx::core::session_rights::current().check_bash(
+            &command,
+            std::path::Path::new(&rights_cwd),
+            &env_keys,
+        ) {
+            return Ok(ToolOutput {
+                shell_outcome: Some(ShellOutcome::Blocked),
+                content_blocks: None,
+                ..ToolOutput::simple(reason)
             });
         }
 
@@ -163,12 +188,57 @@ impl McpTool for CtxShellTool {
         let run_cwd = resolved_cwd
             .as_ref()
             .map(|(cwd, _)| std::path::PathBuf::from(cwd));
-        if let Err(msg) = lean_ctx::core::shell_allowlist::with_run_cwd(run_cwd, || {
-            lean_ctx::core::shell_allowlist::check_shell_allowlist_granted(&command, &grant)
-        }) {
+        let shell_gate = || {
+            lean_ctx_shell_policy::with_run_cwd(run_cwd.clone(), || {
+                lean_ctx_shell_policy::check_shell_allowlist_granted(&command, &grant)
+            })
+        };
+
+        // GHSA-hqgc-cjh7-q3w4: an interpreter heredoc is rerouted to
+        // ctx_execute, so it runs only through ctx_execute's own gates (the
+        // session's rights, then the user's approval of the language) — the
+        // very function ctx_execute calls. When the language has no
+        // approval, the line is judged as the shell command it is: the
+        // shell gate refuses a heredoc into an interpreter as inline code
+        // unless the user allowed inline scripts, and only then does it run,
+        // as a shell command. Nothing runs before these checks.
+        if let Some((lang, code, remainder)) = detect_heredoc_reroute(&command) {
+            match super::ctx_execute::admit_code(ctx, &[(lang.as_str(), code.as_str())]) {
+                Ok(()) => {
+                    return tokio::task::block_in_place(|| {
+                        handle_interpreter_heredoc_reroute(
+                            args,
+                            ctx,
+                            &lang,
+                            &code,
+                            remainder.as_deref(),
+                        )
+                    });
+                }
+                Err(super::ctx_execute::CodeRefusal::Unapproved(message))
+                    if shell_gate().is_err() =>
+                {
+                    return Ok(ToolOutput {
+                        shell_outcome: Some(ShellOutcome::Blocked),
+                        content_blocks: None,
+                        ..ToolOutput::simple(message)
+                    });
+                }
+                Err(super::ctx_execute::CodeRefusal::Unapproved(_)) => {}
+                Err(super::ctx_execute::CodeRefusal::Rights(message)) => {
+                    return Ok(ToolOutput {
+                        shell_outcome: Some(ShellOutcome::Blocked),
+                        content_blocks: None,
+                        ..ToolOutput::simple(message)
+                    });
+                }
+            }
+        }
+
+        if let Err(msg) = shell_gate() {
             // Independent `;`/newline statements: run the allowed ones and
             // name each skipped one, instead of refusing the whole line.
-            if let Some(plan) = lean_ctx::core::shell_allowlist::partial_run(&command, &grant) {
+            if let Some(plan) = lean_ctx_shell_policy::partial_run(&command, &grant) {
                 let mut sub = args.clone();
                 sub.insert("command".into(), Value::String(plan.run));
                 let mut output = self.handle(&sub, ctx)?;
@@ -238,82 +308,59 @@ impl McpTool for CtxShellTool {
             // the root (deliberate sandboxing). Surface that swap as a one-line
             // hint so the caller does not mistake the run dir for the requested
             // one (#629); appended at the end of the output like the other hints.
-            let cwd_jail_reason_was_none = cwd_jail_reason.is_none();
             let cwd_jail_hint = cwd_jail_reason.map_or_else(String::new, |reason| {
                 format!(
                     "\n[cwd: requested path rejected by project-root jail ({reason}) \u{2014} ran in {effective_cwd} instead]"
                 )
             });
+            // #2262: a `cwd` in another checkout (e.g. an EnterWorktree
+            // worktree) does not move relative paths in the file tools. Say so,
+            // so an agent working there does not edit the main checkout.
+            let checkout_hint = if cwd_jail_hint.is_empty() && explicit_cwd.is_some() {
+                other_checkout_note(&ctx.project_root, &effective_cwd).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let cwd_jail_hint = format!("{cwd_jail_hint}{checkout_hint}");
 
-            {
-                let Some(mut session) = crate::server::bounded_lock::write_for(
-                    session_lock,
-                    "ctx_shell_write",
-                    SESSION_LOCK_BUDGET,
-                ) else {
-                    tracing::debug!("[ctx_shell: session lock timeout, proceeding without update]");
-                    let cmd_clone = command.clone();
-                    let cwd_clone = effective_cwd.clone();
-                    let extra_env = match collect_extra_env(args) {
-                        Ok(env) => env,
-                        Err(message) => {
-                            return Ok(ToolOutput {
-                                shell_outcome: Some(ShellOutcome::Blocked),
-                                content_blocks: None,
-                                ..ToolOutput::simple(message)
-                            });
-                        }
-                    };
-                    let execution = crate::server::execute::execute_command_with_env_captured(
-                        &cmd_clone, &cwd_clone, &extra_env, timeout_ms,
-                    );
-                    let admission = lean_ctx::core::context_admission::admit_tool_output(
-                        &execution.output,
-                        execution.completeness,
-                    );
-                    let output = redact_shell_output_secrets(&admission.rendered());
-                    // Keep failure reporting consistent on this degraded path:
-                    // same [exit:N] footer and the same structured outcome (#389).
-                    let exit_suffix =
-                        lean_ctx::shell::exit_status::exit_footer(execution.exit_code);
-                    let final_text = format!("{output}{exit_suffix}");
-                    let final_admission = lean_ctx::core::context_admission::admit_tool_output(
-                        &final_text,
-                        execution.completeness,
-                    );
-                    return Ok(ToolOutput {
-                        shell_outcome: Some(ShellOutcome::Exit(execution.exit_code)),
-                        content_blocks: None,
-                        // Q13: the call's notice goes in front last, after
-                        // admission; nothing above has seen it.
-                        ..ToolOutput::simple(crate::server::execute::with_notice(
-                            execution.notice,
-                            final_admission.rendered(),
-                        ))
-                    });
-                };
-                // #707: a jail-accepted explicit `cwd` param is the client
-                // telling us where it now works (worktree switches arrive
-                // this way, not as `cd` commands) — persist it so path
-                // resolution's divergence check tracks the live checkout.
-                if had_explicit_cwd && cwd_jail_reason_was_none {
-                    session.note_explicit_cwd(&effective_cwd);
-                }
-                session.update_shell_cwd(&command);
+            // #2279: a busy session lock only skips the session update below.
+            // It used to run the command on a separate, bare path with no soft
+            // cap and no cancellation: under concurrent load a long command then
+            // held its handler for the full command timeout, after the host had
+            // given up on the call, and a cancelled call kept its child running.
+            // The command now runs on the one path below in every case.
+            if let Some(mut session) = crate::server::bounded_lock::write_for(
+                session_lock,
+                "ctx_shell_write",
+                SESSION_LOCK_BUDGET,
+            ) {
+                // #2262: neither the `cwd` argument nor a `cd` inside the
+                // command is stored on the session. Subagents share one MCP
+                // connection, so a stored directory let one agent move where
+                // another agent's commands ran and what its relative paths
+                // meant. Both apply to this call only.
+                //
+                // A session without a project root still learns one, but
+                // from the session's own start directory, never from this
+                // call's `cwd`: the root is shared by every agent on the
+                // connection, so one agent's worktree must not become it.
+                // An existing root is never replaced here.
                 let root_missing = session
                     .project_root
                     .as_deref()
                     .is_none_or(|r| r.trim().is_empty());
                 if root_missing {
                     let home = dirs::home_dir().map(|h| h.to_string_lossy().to_string());
-                    if let Some(root) =
-                        lean_ctx::core::protocol::detect_project_root(&effective_cwd)
+                    let start_dir = session.effective_cwd(None);
+                    if let Some(root) = lean_ctx::core::protocol::detect_project_root(&start_dir)
                         && home.as_deref() != Some(root.as_str())
                     {
                         session.project_root = Some(root.clone());
                         lean_ctx::core::index_orchestrator::ensure_all_background(&root);
                     }
                 }
+            } else {
+                tracing::debug!("[ctx_shell: session lock timeout, proceeding without update]");
             }
 
             let arg_raw = get_bool(args, "raw").unwrap_or(false);
@@ -391,12 +438,12 @@ impl McpTool for CtxShellTool {
             }
 
             // Foreground runs still detach onto a pollable job if they outlast
-            // the soft cap, so the MCP host's ~120s abort never strands the
+            // the soft cap, so the MCP host's call abort (~105–120s) never strands the
             // result behind an unresolvable task id (#1106).
             //
             // #1173: `timeout_ms` is the *job's* lifetime, never the foreground
             // wait, so it must not raise this cap. Raising it bought no extra
-            // inline wait — the host aborts at ~120s regardless — it only
+            // inline wait — hosts abort the call at ~105–120s regardless — it only
             // suppressed our own detach, producing exactly the unresolvable
             // task id the cap exists to prevent. Separate knobs, one direction:
             // `LEAN_CTX_SHELL_FG_CAP_MS` moves the cap, `timeout_ms` does not.
@@ -534,12 +581,15 @@ impl McpTool for CtxShellTool {
                             {
                                 let pct = lean_ctx::shell::tee_policy::savings_pct(original, sent);
                                 // Recovery grammar is path-first: agents without ctx_expand
-                                // can still read the saved artifact directly (#936).
+                                // `cat` the saved artifact for the exact original (#936),
+                                // the wording of the proxy's tee hint (`compress::tee_hint`).
+                                // The raw path stays right after "full output at": the
+                                // Claude Code mod parses it there (`register.ts`).
                                 format!(
-                                    "\n[compressed {pct:.0}%: full output at {p} — read it directly (no MCP), or ctx_expand(id=\"{p}\", search=\"…\"|head=N|json_path=\"…\") for a slice]"
+                                    "\n[compressed {pct:.0}%: full output at {p} — open it with a file-read tool or `cat` it to re-read it in full (no MCP), or ctx_expand(id=\"{p}\", search=\"…\"|head=N|json_path=\"…\") for a slice]"
                                 )
                             } else {
-                                format!("\n[full output: {p} — read it directly (no MCP), or ctx_expand(id=\"{p}\")]")
+                                format!("\n[full output: {p} — open it with a file-read tool or `cat` it to re-read it in full (no MCP), or ctx_expand(id=\"{p}\")]")
                             }
                         })
                         .unwrap_or_default()
@@ -724,10 +774,11 @@ fn shell_mismatch_hint(command: &str, output: &str) -> String {
 /// Collect the caller's `env` overrides, refusing protected keys by name instead
 /// of dropping them silently (#1771).
 ///
-/// The inline-override refusal in `core/shell_allowlist/enforcement.rs` points the
+/// The inline-override refusal in `crates/lean-ctx-shell-policy/src/enforcement.rs` points the
 /// caller at this parameter and uses `PATH` as its worked example — yet five of the
 /// nine variables it blocks inline (`PATH`, `GIT_SSH`, `GIT_SSH_COMMAND`,
-/// `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) are also in [`is_dangerous_env_key`].
+/// `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) are also refused here, by the shared override
+/// policy [`lean_ctx_shell_policy::env_override_refused`].
 /// Filtering them away meant the recommended recovery ran the command with the
 /// ambient value and reported success, which is worse than the refusal it replaced:
 /// a wrong result that looks right. Naming the key is the only honest outcome.
@@ -741,7 +792,7 @@ fn collect_extra_env(
     let mut rejected: Vec<&str> = Vec::new();
     for (key, value) in obj {
         let Some(text) = value.as_str() else { continue };
-        if is_dangerous_env_key(key) {
+        if lean_ctx_shell_policy::env_override_refused(key, text) {
             rejected.push(key.as_str());
             continue;
         }
@@ -766,75 +817,14 @@ fn collect_extra_env(
     ))
 }
 
-fn is_dangerous_env_key(key: &str) -> bool {
-    const BLOCKED: &[&str] = &[
-        // Dynamic linker injection
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "DYLD_FRAMEWORK_PATH",
-        // Shell re-entry / startup injection
-        "BASH_ENV",
-        "ENV",
-        "PROMPT_COMMAND",
-        "SHELL",
-        "IFS",
-        "CDPATH",
-        // Binary resolution hijacking
-        "PATH",
-        "GIT_EXEC_PATH",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        // Identity / home directory manipulation
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-        // Language runtime search path hijacking
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "PYTHONHOME",
-        "NODE_PATH",
-        "NODE_OPTIONS",
-        "RUBYOPT",
-        "RUBYLIB",
-        "GEM_PATH",
-        "GEM_HOME",
-        "PERL5LIB",
-        "PERL5OPT",
-        "CLASSPATH",
-        "JAVA_HOME",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "GOPATH",
-        "GOROOT",
-    ];
-    let upper = key.to_uppercase();
-    if BLOCKED.contains(&upper.as_str()) {
-        return true;
-    }
-    if upper.starts_with("LD_") && upper.ends_with("_PATH") {
-        return true;
-    }
-    // Block all lean-ctx config overrides from env
-    if upper.starts_with("LEAN_CTX_") || upper.starts_with("LCTX_") {
-        return true;
-    }
-    false
-}
-
 /// Warn when shell reads secret-like paths via cat/head/tail/less/more.
 /// WARN-ONLY: command still executes, this is purely observational.
 fn warn_shell_secret_paths(command: &str) {
     const READ_CMDS: &[&str] = &["cat", "head", "tail", "less", "more", "bat"];
-    let segments = lean_ctx::core::shell_allowlist::extract_all_commands_pub(command);
+    let segments = lean_ctx_shell_policy::extract_all_commands_pub(command);
     for seg in &segments {
         let trimmed = seg.trim();
-        let tokens = lean_ctx::core::shell_allowlist::shell_tokenize(trimmed);
+        let tokens = lean_ctx_shell_policy::shell_tokenize(trimmed);
         if tokens.is_empty() {
             continue;
         }
@@ -872,15 +862,23 @@ fn should_auto_background(command: &str, timeout_ms: Option<u64>) -> bool {
 }
 
 /// Foreground wait budget before a still-running command is detached into a
-/// pollable background job. Kept below the MCP host's ~120s tool-call abort so
-/// the caller always receives a real `shell_*` job id instead of an
-/// unresolvable task id (#1106). Override with `LEAN_CTX_SHELL_FG_CAP_MS`.
+/// pollable background job. Kept below the MCP host's tool-call abort so the
+/// caller always receives a real `shell_*` job id instead of an unresolvable
+/// task id (#1106). Override with `LEAN_CTX_SHELL_FG_CAP_MS`.
+///
+/// 90 s, not 110 s: hosts abort a call well before 120 s. A bench host closed
+/// the connection at 105–108 s on a plain `sleep 110`, so a 110 s cap never
+/// got to return its detach result; the host saw "Connection closed" and lost
+/// the command. 90 s leaves room for a slow host and for the result's own
+/// trip back.
+pub(crate) const DEFAULT_FOREGROUND_SOFT_CAP_MS: u64 = 90_000;
+
 fn foreground_soft_cap_ms() -> u64 {
     std::env::var("LEAN_CTX_SHELL_FG_CAP_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|&ms| ms > 0)
-        .unwrap_or(110_000)
+        .unwrap_or(DEFAULT_FOREGROUND_SOFT_CAP_MS)
 }
 
 /// Map an interpreter binary to a `ctx_execute` language name.
@@ -947,7 +945,7 @@ fn prelude_has_compound_operator(prelude: &str) -> bool {
 /// Detect interpreter heredoc patterns and extract the language + code body.
 /// Returns `Some((language, code, remainder))` where remainder is any command
 /// after the heredoc terminator that still needs shell execution.
-fn detect_heredoc_reroute(command: &str) -> Option<(String, String, Option<String>)> {
+pub(crate) fn detect_heredoc_reroute(command: &str) -> Option<(String, String, Option<String>)> {
     if !command.contains("<<") {
         return None;
     }
@@ -958,7 +956,7 @@ fn detect_heredoc_reroute(command: &str) -> Option<(String, String, Option<Strin
     }
 
     let first_line = lines[0];
-    let delims = lean_ctx::core::shell_allowlist::heredoc_delims(first_line, false);
+    let delims = lean_ctx_shell_policy::heredoc_delims(first_line, false);
     if delims.len() != 1 {
         return None;
     }
@@ -1061,14 +1059,14 @@ fn has_trailing_tokens_after_heredoc_delim(line: &str, heredoc_pos: usize) -> bo
     while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
         i += 1;
     }
-    let Some((_, _, next)) = lean_ctx::core::shell_allowlist::read_heredoc_delim(bytes, i) else {
+    let Some((_, _, next)) = lean_ctx_shell_policy::read_heredoc_delim(bytes, i) else {
         return true;
     };
     !line[next..].trim().is_empty()
 }
 
 fn parse_interpreter_heredoc_prelude(prelude: &str) -> Option<&'static str> {
-    let tokens = lean_ctx::core::shell_allowlist::shell_tokenize(prelude.trim());
+    let tokens = lean_ctx_shell_policy::shell_tokenize(prelude.trim());
     let mut idx = 0;
     while idx < tokens.len() && is_env_assignment_token(&tokens[idx]) {
         idx += 1;
@@ -1129,7 +1127,7 @@ fn handle_interpreter_heredoc_reroute(
     ctx: &ToolContext,
     language: &str,
     code: &str,
-    remainder: Option<String>,
+    remainder: Option<&str>,
 ) -> Result<ToolOutput, ErrorData> {
     let timeout_ms = get_int(args, "timeout_ms").and_then(|n| u64::try_from(n).ok());
     let timeout_secs = timeout_ms.map(|ms| ms.div_ceil(1000).max(1));
@@ -1141,6 +1139,47 @@ fn handle_interpreter_heredoc_reroute(
     // and wrote the wrong tree while reporting success.
     let explicit_cwd = get_str(args, "cwd");
     let exec_cwd = resolve_reroute_cwd(ctx, explicit_cwd.as_deref())?;
+
+    // GHSA-hqgc-cjh7-q3w4: everything the shell remainder needs is settled
+    // before the interpreter runs, so a refused remainder never leaves the
+    // heredoc half executed behind a "blocked" answer.
+    let remainder_run = match remainder {
+        None => None,
+        Some(rest_cmd) => {
+            let run_cwd = exec_cwd.as_deref().map(std::path::PathBuf::from);
+            if let Err(msg) = lean_ctx_shell_policy::with_run_cwd(run_cwd, || {
+                lean_ctx_shell_policy::check_shell_allowlist_granted(
+                    rest_cmd,
+                    &crate::server::shell_approval::current_grant(),
+                )
+            }) {
+                return Ok(ToolOutput {
+                    shell_outcome: Some(ShellOutcome::Blocked),
+                    content_blocks: None,
+                    ..ToolOutput::simple(format!(
+                        "[remainder blocked by shell allowlist; nothing ran, \
+                         the heredoc included]\n{msg}"
+                    ))
+                });
+            }
+            // Unchanged from before #1666: running the shell remainder
+            // requires a validated working directory.
+            let effective_cwd = exec_cwd
+                .clone()
+                .ok_or_else(|| ErrorData::internal_error("session not available", None))?;
+            let extra_env = match collect_extra_env(args) {
+                Ok(env) => env,
+                Err(message) => {
+                    return Ok(ToolOutput {
+                        shell_outcome: Some(ShellOutcome::Blocked),
+                        content_blocks: None,
+                        ..ToolOutput::simple(message)
+                    });
+                }
+            };
+            Some((rest_cmd.to_string(), effective_cwd, extra_env))
+        }
+    };
 
     let (exec_text, exec_outcome) = crate::tools::ctx_execute::handle_in(
         language,
@@ -1160,7 +1199,7 @@ fn handle_interpreter_heredoc_reroute(
         lean_ctx::core::context_admission::admit_tool_output(&exec_text, exec_completeness);
     let exec_text = lean_ctx::core::redaction::redact_text_if_enabled(&exec_admission.rendered());
 
-    let Some(rest_cmd) = remainder else {
+    let Some((rest_cmd, effective_cwd, extra_env)) = remainder_run else {
         let final_text = format!("{exec_text}{reroute_note}");
         let final_admission =
             lean_ctx::core::context_admission::admit_tool_output(&final_text, exec_completeness);
@@ -1177,45 +1216,65 @@ fn handle_interpreter_heredoc_reroute(
         });
     };
 
-    if let Err(msg) = lean_ctx::core::shell_allowlist::check_shell_allowlist_granted(
-        &rest_cmd,
-        &crate::server::shell_approval::current_grant(),
-    ) {
-        let blocked =
-            format!("{exec_text}{reroute_note}\n\n[remainder blocked by shell allowlist]\n{msg}");
-        return Ok(ToolOutput {
-            shell_outcome: Some(ShellOutcome::Blocked),
-            content_blocks: None,
-            ..ToolOutput::simple(blocked)
-        });
-    }
-
-    // Unchanged from before #1666: running the shell remainder requires a
-    // validated working directory.
-    let effective_cwd =
-        exec_cwd.ok_or_else(|| ErrorData::internal_error("session not available", None))?;
-
-    let extra_env = match collect_extra_env(args) {
-        Ok(env) => env,
-        Err(message) => {
-            return Ok(ToolOutput {
-                shell_outcome: Some(ShellOutcome::Blocked),
-                content_blocks: None,
-                ..ToolOutput::simple(message)
-            });
-        }
+    // The remainder is an ordinary shell command and gets the same foreground
+    // contract as the non-rerouted path: the caller's cancel stops it, and the
+    // foreground soft cap detaches it to a background job instead of holding
+    // the call past the host's abort (#1106, #1173).
+    let soft_cap = std::time::Duration::from_millis(foreground_soft_cap_ms());
+    let (remainder_output, shell_exit, remainder_completeness, retained_withheld, remainder_notice) =
+        match crate::server::background_shell::run_foreground_or_detach_captured(
+            rest_cmd.clone(),
+            effective_cwd,
+            extra_env,
+            timeout_ms,
+            soft_cap,
+            None,
+            ctx.cancel.as_ref(),
+        ) {
+            crate::server::background_shell::CapturedForegroundResult::Finished {
+                output,
+                exit_code,
+                completeness,
+                retained_withheld,
+                notice,
+            } => (output, exit_code, completeness, retained_withheld, notice),
+            crate::server::background_shell::CapturedForegroundResult::Detached { job_id } => {
+                let text = format!(
+                    "{exec_text}{reroute_note}\n\n[heredoc remainder via ctx_shell]\n\
+                     [auto-background:{job_id} still running — passed the {}s foreground cap, not an error; output is kept and delivered by ctx_shell(background_action=\"status\", job_id=\"{job_id}\"), or background_action=\"cancel\" to stop it]",
+                    soft_cap.as_secs()
+                );
+                return Ok(ToolOutput {
+                    original_tokens: lean_ctx::core::tokens::count_tokens(&text),
+                    text,
+                    saved_tokens: 0,
+                    mode: Some("heredoc-reroute".to_string()),
+                    path: None,
+                    changed: false,
+                    shell_outcome: Some(ShellOutcome::Background(BackgroundShellOutcome {
+                        state: BackgroundJobState::Running,
+                        exit_code: None,
+                        job_id,
+                        archive_id: None,
+                        archive_truncated: None,
+                        captured_chars: None,
+                        archived_chars: None,
+                        summary: "auto-detached heredoc remainder is still running".to_string(),
+                        is_error: false,
+                        display: None,
+                    })),
+                    content_blocks: None,
+                });
+            }
+        };
+    let remainder_display = if retained_withheld {
+        "[lean-ctx gateway: retained output withheld by storage policy]".to_string()
+    } else {
+        remainder_output
     };
-
-    let shell_execution = crate::server::execute::execute_command_with_env_captured(
-        &rest_cmd,
-        &effective_cwd,
-        &extra_env,
-        timeout_ms,
-    );
-    let shell_exit = shell_execution.exit_code;
     let shell_admission = lean_ctx::core::context_admission::admit_tool_output(
-        &shell_execution.output,
-        shell_execution.completeness,
+        &remainder_display,
+        remainder_completeness,
     );
     let shell_output = redact_shell_output_secrets(&shell_admission.rendered());
     let arg_raw = get_bool(args, "raw").unwrap_or(false);
@@ -1235,15 +1294,14 @@ fn handle_interpreter_heredoc_reroute(
     let combined = format!(
         "{exec_text}{reroute_note}\n\n[heredoc remainder via ctx_shell]\n{shell_text}{exit_suffix}"
     );
-    let mut completeness = shell_execution.completeness;
+    let mut completeness = remainder_completeness;
     // ctx_execute currently exposes no raw-byte capture flags for the heredoc
     // half, so the combined output cannot claim full inspection coverage.
     completeness.reader_incomplete = true;
     let final_admission =
         lean_ctx::core::context_admission::admit_tool_output(&combined, completeness);
     // Q13: the shell half's notice goes in front last, after admission.
-    let text =
-        crate::server::execute::with_notice(shell_execution.notice, final_admission.rendered());
+    let text = crate::server::execute::with_notice(remainder_notice, final_admission.rendered());
     let token_count = lean_ctx::core::tokens::count_tokens(&text);
     Ok(ToolOutput {
         text,
@@ -1282,6 +1340,64 @@ fn detect_bare_cat_file(command: &str) -> Option<String> {
         return None;
     }
     Some(file_path.to_string())
+}
+
+/// The nearest directory at or above `start` that holds a `.git` entry (a
+/// directory in a main checkout, a file in a worktree), by the shared
+/// `promote_to_git_root` walk; `None` when there is none.
+fn nearest_git_boundary(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let start = lean_ctx::core::pathutil::safe_canonicalize_or_self(start);
+    let found = std::path::PathBuf::from(lean_ctx::core::command_root::promote_to_git_root(
+        &start.to_string_lossy(),
+    ));
+    found.join(".git").exists().then_some(found)
+}
+
+/// #2262: one stable line when `cwd` lies in a different git checkout than
+/// `project_root` (an EnterWorktree worktree, say). A monorepo subdirectory
+/// shares the root's boundary and gets no line; so does a side without `.git`.
+fn other_checkout_note(project_root: &str, cwd: &str) -> Option<String> {
+    if project_root.trim().is_empty() || project_root == "." {
+        return None;
+    }
+    let root_boundary = nearest_git_boundary(std::path::Path::new(project_root))?;
+    let cwd_boundary = nearest_git_boundary(std::path::Path::new(cwd))?;
+    (root_boundary != cwd_boundary).then(|| {
+        format!(
+            "\n[note: relative paths in ctx_read/ctx_patch resolve to {project_root}; use absolute paths for {}]",
+            cwd_boundary.display()
+        )
+    })
+}
+
+/// Classify `command` by the `tool_output` table (pz21 §1.8). A match makes
+/// every command output this call admits `tool_output` (fenced, the session
+/// tainted) and taints the session at once with each file it downloads, so
+/// a later `ctx_read` of exactly that file is fenced too.
+fn note_tool_output(command: &str, cwd: Option<&str>, project_root: &str) {
+    use lean_ctx::core::context_admission::{capture, origin};
+    let Some(found) = lean_ctx::core::context_admission::tool_output::classify(command) else {
+        // The project's own command: said explicitly, since an unclassified
+        // output is admitted as of unknown origin.
+        if let Some(capture) = capture::current() {
+            capture.set_output_class(lean_ctx::core::patterns::output_class(command));
+        }
+        return;
+    };
+    let class = found.class();
+    if let Some(capture) = capture::current() {
+        capture.set_output_class(class.clone());
+    }
+    capture::note_origin(&class);
+    let root = std::path::Path::new(project_root);
+    let base = cwd.map_or(root, std::path::Path::new);
+    for download in &found.downloads {
+        let class = origin::download_origin(root, base, std::path::Path::new(download)).map_or(
+            origin::SourceClass::Unclassified { tool: "download" },
+            origin::SourceClass::External,
+        );
+        capture::note_origin(&class);
+    }
 }
 
 #[cfg(test)]

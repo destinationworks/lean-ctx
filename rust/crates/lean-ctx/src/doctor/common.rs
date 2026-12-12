@@ -67,6 +67,33 @@ pub(super) fn print_check(outcome: &Outcome, scored: bool) {
     println!("  {mark}  {}", tildify_home(&outcome.line));
 }
 
+/// The text lines of an [`super::Advice`] below its check line (rc4-220):
+/// the sentence, then each fix with what it changes and its commands.
+pub(super) fn advice_lines(advice: &super::Advice) -> Vec<String> {
+    let mut lines = vec![format!("       {DIM}{}{RST}", advice.detail)];
+    if advice.actions.len() > 1 {
+        lines.push(format!("       {DIM}Fix it one of these ways:{RST}"));
+    }
+    for action in &advice.actions {
+        lines.push(format!(
+            "       {}{}{RST}  {DIM}{}{RST}",
+            super::YELLOW,
+            action.label,
+            action.changes
+        ));
+        for command in &action.commands {
+            lines.push(format!("         {DIM}${RST} {command}"));
+        }
+    }
+    lines
+}
+
+pub(super) fn print_advice(advice: &super::Advice) {
+    for line in advice_lines(advice) {
+        super::emit_line(&line);
+    }
+}
+
 pub(super) fn status_mark(ok: bool, scored: bool, line: &str) -> String {
     match (ok, scored) {
         (false, true) => format!("{RED}✗{RST}"),
@@ -358,6 +385,20 @@ pub(super) fn mcp_config_locations(home: &std::path::Path) -> Vec<McpLocation> {
             path,
         });
     }
+    // #2198: Muse Code user settings (`$XDG_CONFIG_HOME/muse/settings.json`).
+    {
+        let path = lean_ctx::core::editor_registry::muse_settings_path(home);
+        let display = if path == home.join(".config").join("muse").join("settings.json") {
+            "~/.config/muse/settings.json".to_string()
+        } else {
+            path.display().to_string()
+        };
+        locations.push(McpLocation {
+            name: "Muse Code",
+            display,
+            path,
+        });
+    }
     locations.push(McpLocation {
         name: "Amazon Q",
         display: "~/.aws/amazonq/default.json".into(),
@@ -518,7 +559,8 @@ pub(super) fn has_lean_ctx_mcp_entry(content: &str) -> bool {
         //   mcpServers       — most agents (Cursor, Claude, Windsurf, …)
         //   servers          — VS Code mcp.json
         //   context_servers  — Zed settings.json
-        for key in ["mcpServers", "servers", "context_servers"] {
+        //   mcp_servers      — Muse Code settings.json, legacy spelling (#2198)
+        for key in ["mcpServers", "servers", "context_servers", "mcp_servers"] {
             if let Some(servers) = json.get(key).and_then(|v| v.as_object())
                 && servers.contains_key("lean-ctx")
             {

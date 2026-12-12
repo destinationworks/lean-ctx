@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-use chrono::Utc;
+use lean_ctx_time::UtcDateTime;
 
 use lean_ctx::core::editor_registry::{EditorTarget, WriteAction, WriteOptions};
 use lean_ctx::core::portable_binary::resolve_agent_binary;
-use lean_ctx::core::setup_report::{PlatformInfo, SetupItem, SetupReport, SetupStepReport};
+use lean_ctx_ext::core::setup_report::{PlatformInfo, SetupItem, SetupReport, SetupStepReport};
 use lean_ctx_hooks::hooks::{HookMode, recommend_hook_mode};
 
 use super::helpers::shorten_path;
@@ -13,7 +13,7 @@ use super::options::SetupOptions;
 
 pub fn run_setup_with_options(opts: &SetupOptions) -> Result<SetupReport, String> {
     let _quiet_guard = opts.json.then(lean_ctx::core::runtime_flags::scoped_quiet);
-    let started_at = Utc::now();
+    let started_at = UtcDateTime::now();
     let home = lean_ctx::core::home::resolve_home_dir()
         .ok_or_else(|| "Cannot determine home directory".to_string())?;
     let binary = resolve_agent_binary();
@@ -74,7 +74,7 @@ pub fn run_setup_with_options(opts: &SetupOptions) -> Result<SetupReport, String
         .extend(deselected_items(&deselected, &home_str));
     let mut steps = vec![
         build_shell_hook_step(opts, &binary),
-        build_daemon_step(),
+        build_daemon_step(opts),
         editor_step,
         build_rules_step(opts, &home, should_inject, &allows),
     ];
@@ -91,7 +91,7 @@ pub fn run_setup_with_options(opts: &SetupOptions) -> Result<SetupReport, String
     }
 
     steps.extend([
-        super::intelligence::report(),
+        super::intelligence::report(!opts.refresh_only),
         build_tool_profile_step(),
         build_proxy_step(opts, &home),
         build_doctor_compact_step(),
@@ -183,8 +183,42 @@ fn build_selection_step(keys: &std::collections::BTreeSet<String>) -> SetupStepR
     step
 }
 
+/// What the update's setup refresh does with an integration: an update
+/// replaces the binary and refreshes what the user installed, and never adds
+/// a shell hook, agent aliases or an autostart unit (launch 09.12.2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefreshScope {
+    /// Not a refresh (`setup`, `init`): install as asked.
+    Install,
+    /// A refresh of an installed integration.
+    Refresh,
+    /// A refresh, but the integration is not installed: left alone.
+    LeaveAlone,
+}
+
+pub(super) fn refresh_scope(refresh_only: bool, installed: bool) -> RefreshScope {
+    match (refresh_only, installed) {
+        (false, _) => RefreshScope::Install,
+        (true, true) => RefreshScope::Refresh,
+        (true, false) => RefreshScope::LeaveAlone,
+    }
+}
+
 fn build_shell_hook_step(opts: &SetupOptions, _binary: &str) -> SetupStepReport {
     let mut shell_step = setup_step("shell_hook");
+    if refresh_scope(opts.refresh_only, lean_ctx::shell_hook::is_installed())
+        == RefreshScope::LeaveAlone
+    {
+        shell_step.items.push(SetupItem {
+            name: "universal_shell_hook".to_string(),
+            status: "skipped".to_string(),
+            path: None,
+            note: Some(
+                "not installed; an update adds none. Install: lean-ctx init --global".to_string(),
+            ),
+        });
+        return shell_step;
+    }
     if !opts.non_interactive || opts.yes {
         if opts.json {
             crate::cli::cmd_init_quiet(&["--global".to_string()]);
@@ -244,8 +278,54 @@ fn build_shell_hook_step(opts: &SetupOptions, _binary: &str) -> SetupStepReport 
     shell_step
 }
 
-fn build_daemon_step() -> SetupStepReport {
+fn build_daemon_step(opts: &SetupOptions) -> SetupStepReport {
+    use lean_ctx::daemon_autostart::{self as autostart, Supervision};
     let mut daemon_step = setup_step("daemon");
+    // The updater restarts a running daemon on the new binary itself; a
+    // refresh never installs an autostart unit nor starts a daemon.
+    if refresh_scope(opts.refresh_only, autostart::is_installed()) == RefreshScope::LeaveAlone {
+        daemon_step.items.push(SetupItem {
+            name: "serve --daemon".to_string(),
+            status: "skipped".to_string(),
+            path: None,
+            note: Some(
+                "no autostart unit; an update adds none. Enable: lean-ctx daemon enable"
+                    .to_string(),
+            ),
+        });
+        return daemon_step;
+    }
+    // Supervised where the platform has a supervisor: the daemon starts at
+    // login and restarts after a crash, so Cloud's background sync never
+    // depends on a daemon started by hand. A supervised daemon is
+    // restarted to load this build.
+    let supervision = if cfg!(test) {
+        Supervision::Skipped
+    } else {
+        autostart::ensure_supervised(true)
+    };
+    match supervision {
+        Supervision::Already | Supervision::Installed => {
+            daemon_step.items.push(SetupItem {
+                name: "serve --daemon".to_string(),
+                status: if supervision == Supervision::Already {
+                    "restarted"
+                } else {
+                    "supervised"
+                }
+                .to_string(),
+                path: autostart::service_file_path().map(|p| p.display().to_string()),
+                note: Some(autostart::supervision_line(supervision).unwrap_or_else(|| {
+                    "supervised: starts at login and restarts after a crash".to_string()
+                })),
+            });
+            return daemon_step;
+        }
+        Supervision::Failed => daemon_step.warnings.push(
+            "the daemon could not be set up to start by itself (run `lean-ctx daemon enable`); started without supervision".to_string(),
+        ),
+        Supervision::Skipped => {}
+    }
     let was_running = lean_ctx::daemon::is_daemon_running();
     if was_running {
         let _ = lean_ctx::daemon::stop_daemon();
@@ -668,6 +748,8 @@ fn build_claude_mod_step(opts: &SetupOptions, targets: &[EditorTarget]) -> Optio
     // (`front_loaded_tools`, 9 by default), which would put their schemas back
     // into every request. The no-MCP governor has no lean-ctx MCP tools, so
     // there the mod adds nothing the model sees (its hooks key on the server).
+    // Setup and the rewire never disable an installed mod: only an explicit
+    // `init --mode governor-mcp` does, once (a re-enabled plugin stays on).
     if lean_ctx::core::home::resolve_home_dir()
         .and_then(|h| lean_ctx_hooks::hooks::agents::claude_governor::installed_arm(&h))
         == Some(lean_ctx_hooks::hooks::agents::claude_governor::GovernorArm::McpDeferred)
@@ -877,10 +959,10 @@ fn maybe_enable_ide_config_access(opts: &SetupOptions) {
 }
 
 fn build_setup_report(
-    started_at: chrono::DateTime<Utc>,
+    started_at: lean_ctx_time::UtcDateTime,
     steps: Vec<SetupStepReport>,
 ) -> SetupReport {
-    let finished_at = Utc::now();
+    let finished_at = UtcDateTime::now();
     let success = steps.iter().all(|s| s.ok);
     SetupReport {
         schema_version: 1,
@@ -1025,5 +1107,39 @@ mod rule_steering_policy_tests {
             &SetupOptions::default(),
             &explicit_true
         ));
+    }
+}
+
+#[cfg(test)]
+mod update_refresh_scope_tests {
+    use super::*;
+
+    /// Launch 09.12.2026 (W3 finding 1): `update` refreshes only what the
+    /// user installed; on a bare-binary install it adds no shell hook,
+    /// aliases or autostart unit.
+    #[test]
+    fn update_refresh_never_installs_new_integrations() {
+        assert_eq!(refresh_scope(true, false), RefreshScope::LeaveAlone);
+        assert_eq!(refresh_scope(true, true), RefreshScope::Refresh);
+        // `setup` / `init` still install on request.
+        assert_eq!(refresh_scope(false, false), RefreshScope::Install);
+        assert_eq!(refresh_scope(false, true), RefreshScope::Install);
+    }
+
+    /// The refresh's options are the update's; the shell hook step leaves a
+    /// home without a hook alone before touching any rc file.
+    #[test]
+    fn refresh_options_mark_the_update() {
+        let source = include_str!("update_refresh.rs");
+        assert!(source.contains("refresh_only: true"));
+        let own = include_str!("with_options.rs").replace("\r\n", "\n");
+        let hook = &own[own.find("fn build_shell_hook_step").unwrap()..];
+        let leave = hook.find("RefreshScope::LeaveAlone").unwrap();
+        assert!(leave < hook.find("install_all(").unwrap());
+        assert!(leave < hook.find("cmd_init(").unwrap());
+        let daemon = &own[own.find("fn build_daemon_step").unwrap()..];
+        let leave = daemon.find("RefreshScope::LeaveAlone").unwrap();
+        assert!(leave < daemon.find("ensure_supervised(").unwrap());
+        assert!(leave < daemon.find("start_daemon(").unwrap());
     }
 }

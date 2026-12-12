@@ -18,11 +18,24 @@ pub(crate) fn shell_allowlist_outcome() -> Outcome {
         };
     }
 
+    // #2236: a release build pins the gate's policy to the account's home as
+    // the OS records it. With no such entry, no config.toml is ever read and
+    // the gate runs on the built-in defaults — say so instead of reporting
+    // the default allowlist as if it were the user's.
+    if shell_policy_home_unresolvable() {
+        return Outcome {
+            ok: false,
+            line: format!(
+                "{BOLD}Shell allowlist{RST}  {RED}no account-database entry for this user → config.toml never read, running on DEFAULTS{RST}  {DIM}(`getent passwd $(id -u)` must return a line with an absolute home; on a directory-service host make the account resolvable to this binary){RST}"
+            ),
+        };
+    }
+
     // GL #788: the security mode overrides the allowlist view, so surface a
     // relaxed posture loudly — an unexpected `off`/`warn` must never hide behind
     // a populated allowlist.
-    match lean_ctx::core::shell_allowlist::ShellSecurity::resolve() {
-        lean_ctx::core::shell_allowlist::ShellSecurity::Off => {
+    match lean_ctx_shell_policy::ShellSecurity::resolve() {
+        lean_ctx_shell_policy::ShellSecurity::Off => {
             return Outcome {
                 ok: true,
                 line: format!(
@@ -30,7 +43,7 @@ pub(crate) fn shell_allowlist_outcome() -> Outcome {
                 ),
             };
         }
-        lean_ctx::core::shell_allowlist::ShellSecurity::Warn => {
+        lean_ctx_shell_policy::ShellSecurity::Warn => {
             return Outcome {
                 ok: true,
                 line: format!(
@@ -38,10 +51,10 @@ pub(crate) fn shell_allowlist_outcome() -> Outcome {
                 ),
             };
         }
-        lean_ctx::core::shell_allowlist::ShellSecurity::Enforce => {}
+        lean_ctx_shell_policy::ShellSecurity::Enforce => {}
     }
 
-    let effective = lean_ctx::core::shell_allowlist::effective_allowlist_pub();
+    let effective = lean_ctx_shell_policy::effective_allowlist_pub();
     if effective.is_empty() {
         return Outcome {
             ok: true,
@@ -51,7 +64,7 @@ pub(crate) fn shell_allowlist_outcome() -> Outcome {
         };
     }
 
-    let invalid = lean_ctx::core::shell_allowlist::invalid_allowlist_entries_pub();
+    let invalid = lean_ctx_shell_policy::invalid_allowlist_entries_pub();
     let invalid_note = if invalid.is_empty() {
         String::new()
     } else {
@@ -71,13 +84,20 @@ pub(crate) fn shell_allowlist_outcome() -> Outcome {
     }
 }
 
+/// True when the gate's policy is pinned to the real home but the account
+/// database has no home for this user (#2236).
+fn shell_policy_home_unresolvable() -> bool {
+    use lean_ctx::core::config::shell_policy;
+    shell_policy::pinned() && shell_policy::config_path().is_none()
+}
+
 /// GH #1419 follow-up: upgrade advisory — multi-word entries with no
 /// trailing `*` whose meaning changed under subcommand scoping (exact match
 /// only, previously "whole binary"). Read-only; `--fix` deliberately does
 /// NOT add the `*` automatically, since that would widen access — the user
 /// must choose. `None` when there's nothing to report.
 pub(crate) fn shell_allowlist_upgrade_advisory_outcome() -> Option<Outcome> {
-    let narrowed = lean_ctx::core::shell_allowlist::narrowed_allowlist_entries_pub();
+    let narrowed = lean_ctx_shell_policy::narrowed_allowlist_entries_pub();
     if narrowed.is_empty() {
         return None;
     }
@@ -97,8 +117,8 @@ pub(crate) fn shell_allowlist_upgrade_advisory_outcome() -> Option<Outcome> {
 /// are a permissive union, so this only warns; it never refuses. `None`
 /// when there's nothing to report.
 pub(crate) fn shell_allowlist_shadowing_outcome() -> Option<Outcome> {
-    let effective = lean_ctx::core::shell_allowlist::effective_allowlist_pub();
-    let shadowed = lean_ctx::core::shell_allowlist::shadowed_allowlist_entries_pub(&effective);
+    let effective = lean_ctx_shell_policy::effective_allowlist_pub();
+    let shadowed = lean_ctx_shell_policy::shadowed_allowlist_entries_pub(&effective);
     if shadowed.is_empty() {
         return None;
     }
@@ -341,7 +361,7 @@ pub(crate) fn permission_inheritance_outcome() -> Outcome {
         };
     }
     let policy = dirs::home_dir()
-        .map(|home| lean_ctx::core::ide_permissions::load_opencode(&home, None))
+        .map(|home| lean_ctx_ext::core::ide_permissions::load_opencode(&home, None))
         .unwrap_or_default();
     let detail = if policy.is_empty() {
         "on, but no OpenCode permission rules found yet".to_string()

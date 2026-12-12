@@ -13,8 +13,10 @@ mod commandcode;
 mod copilot;
 mod crush;
 mod gemini;
+mod goose;
 mod hermes;
 mod jetbrains;
+mod muse;
 mod omp;
 mod openclaw;
 mod opencode;
@@ -45,9 +47,13 @@ pub(crate) use crush::*;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use gemini::*;
 #[allow(clippy::wildcard_imports)]
+pub(crate) use goose::*;
+#[allow(clippy::wildcard_imports)]
 pub(crate) use hermes::*;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use jetbrains::*;
+#[allow(clippy::wildcard_imports)]
+pub(crate) use muse::*;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use omp::*;
 #[allow(clippy::wildcard_imports)]

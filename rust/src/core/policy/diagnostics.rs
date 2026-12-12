@@ -60,18 +60,8 @@ pub(crate) fn target(base: PathBuf) -> Option<Target> {
 }
 
 fn is_plain_directory(metadata: &std::fs::Metadata) -> bool {
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    true
+    // A symlink or (on Windows) a junction or other reparse point is not one.
+    metadata.is_dir() && !crate::core::pathutil::is_symlink_or_reparse(metadata)
 }
 
 impl Target {
@@ -100,11 +90,8 @@ impl Target {
             return;
         }
         #[cfg(unix)]
-        if self.scoped {
-            use std::os::unix::fs::PermissionsExt;
-            if std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).is_err() {
-                return;
-            }
+        if self.scoped && crate::core::secure_fs::restrict_to_owner(parent).is_err() {
+            return;
         }
         let lock_path = self.path.with_extension("lock");
         let Ok(lock) = open_append(&lock_path) else {
@@ -119,19 +106,18 @@ impl Target {
             Duration::from_millis(50)
         };
         let deadline = Instant::now() + wait;
-        loop {
+        let _lock = loop {
             match lock.try_lock_exclusive() {
-                Ok(()) => break,
+                Ok(()) => break crate::core::file_lock::FlockGuard::from_locked(lock),
                 Err(e) if crate::core::file_lock::is_contended(&e) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => return,
             }
-        }
+        };
         if regular_or_absent(&self.path) && self.refresh_existing() {
             action();
         }
-        let _ = FileExt::unlock(&lock);
     }
 
     pub(crate) fn read(&self) -> Option<String> {

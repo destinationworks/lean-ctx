@@ -161,6 +161,47 @@ pub fn verify(path: &Path) -> VerifyResult {
     }
 }
 
+/// [`verify`] and [`load`] in one streaming pass: `visit` sees every event
+/// `load` would return, in file order (also past a break in the chain),
+/// without the ledger being held in memory. Returns the chain check, equal
+/// to [`verify`]'s, and the number of events visited.
+pub fn verify_each(path: &Path, mut visit: impl FnMut(&SavingsEvent)) -> (VerifyResult, usize) {
+    let Ok(file) = fs::File::open(path) else {
+        return (VerifyResult::empty(), 0);
+    };
+    let mut prev = GENESIS.to_string();
+    let mut total = 0usize;
+    let mut broken = false;
+    let mut visited = 0usize;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(ev) = serde_json::from_str::<SavingsEvent>(&line) else {
+            broken = true;
+            continue;
+        };
+        if !broken {
+            // The same check as `verify`, which stops at the first break.
+            if ev.prev_hash == prev && ev.hash_matches(&prev) {
+                prev.clone_from(&ev.entry_hash);
+                total += 1;
+            } else {
+                broken = true;
+            }
+        }
+        visited += 1;
+        visit(&ev);
+    }
+    let result = if broken {
+        VerifyResult::invalid_at(total)
+    } else {
+        VerifyResult {
+            total,
+            valid: true,
+            first_invalid_at: None,
+        }
+    };
+    (result, visited)
+}
+
 /// Re-hashes the whole ledger under the current (v2) canonical scheme, rewriting the file in
 /// place. Repairs a chain that broke purely from the legacy `{:.6}` float round-trip bug (not
 /// tampering): the stored event *content* is preserved verbatim, only `prev_hash`/`entry_hash`
@@ -250,17 +291,17 @@ pub fn daily_bounce_trend(path: &Path, days: u32) -> Vec<(String, u64, u64)> {
     let Ok(file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(days));
+    let cutoff = lean_ctx_time::UtcDateTime::now() - lean_ctx_time::Duration::days(i64::from(days));
 
     let mut by_day: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(ev) = serde_json::from_str::<SavingsEvent>(&line) else {
             continue;
         };
-        let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&ev.ts) else {
+        let Ok(ts) = lean_ctx_time::OffsetDateTime::parse_from_rfc3339(&ev.ts) else {
             continue;
         };
-        if ts.with_timezone(&chrono::Utc) < cutoff {
+        if ts.to_utc() < cutoff {
             continue;
         }
         let day = ev.ts.get(..10).unwrap_or("").to_string();
@@ -456,7 +497,8 @@ pub fn bounce_tokens_since(path: &Path, days: Option<u32>) -> u64 {
     let Ok(file) = fs::File::open(path) else {
         return 0;
     };
-    let cutoff = days.map(|d| chrono::Utc::now() - chrono::Duration::days(i64::from(d)));
+    let cutoff = days
+        .map(|d| lean_ctx_time::UtcDateTime::now() - lean_ctx_time::Duration::days(i64::from(d)));
     let mut total = 0u64;
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(ev) = serde_json::from_str::<SavingsEvent>(&line) else {
@@ -466,8 +508,8 @@ pub fn bounce_tokens_since(path: &Path, days: Option<u32>) -> u64 {
             continue;
         }
         if let Some(cut) = cutoff {
-            match chrono::DateTime::parse_from_rfc3339(&ev.ts) {
-                Ok(t) if t.with_timezone(&chrono::Utc) < cut => continue,
+            match lean_ctx_time::OffsetDateTime::parse_from_rfc3339(&ev.ts) {
+                Ok(t) if t.to_utc() < cut => continue,
                 _ => {}
             }
         }
@@ -683,7 +725,9 @@ mod tests {
     #[test]
     fn daily_bounce_trend_counts_bounces_against_reads_per_day() {
         let p = temp_path("trend");
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let today = lean_ctx_time::UtcDateTime::now()
+            .format("%Y-%m-%d")
+            .to_string();
 
         // Two reads + one bounce today; an old event outside the window.
         let mut read1 = sample(500);

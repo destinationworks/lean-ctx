@@ -110,6 +110,25 @@ per machine, memory runs out. Therefore:
   once per integrated batch, on one machine at a time.
 - A worker that needs a runnable binary asks the lead instead of building one.
 
+### Never wait on a build (owner 2026-11-20)
+
+On a shared target, Cargo's build-dir lock serializes every cargo process on
+the machine, so most check wall time is waiting for other builds. Where the
+local `verifyd` service is installed, use it instead of your own `cargo check`:
+- `verifyd submit --no-wait` hands the exact working tree (tracked +
+  untracked) to the one warm verifier and returns in about 1 s; it checks the
+  affected workspace packages and their reverse dependencies. Keep working,
+  then `verifyd result`: exit 0 green, 1 red, 3 pending or stale (the tree
+  changed since the submit; submit again). Plain `verifyd submit` blocks.
+- A verified tree answers at once from the signed local ledger; identical
+  requests share one compile. `--cmd clippy` runs clippy with `-D warnings`.
+- Never poll another agent's cargo process with `sleep` loops. Without
+  verifyd, run the `cargo check` above once and do other work while it queues.
+- verifyd evidence is local only: it never replaces the MR pipeline and is
+  never landing evidence.
+- CI: when a pipeline goes red, retry only its failed jobs. Never start a new
+  pipeline for the same commit.
+
 ### Split before you grow (owner 2026-11-01)
 
 The engine crate `lean_ctx` is being split into workspace crates; Rust stays
@@ -163,8 +182,8 @@ Per-area commands and timings: `rust/CRATE_MAP.md` ("Edit loop by area").
 - Put new CLI, UI, setup and report code in `crates/lean-ctx`. It imports the
   engine as `lean_ctx::…`; engine items it needs must be `pub`. Engine test
   helpers use `#[cfg(any(test, feature = "test-support"))]`, enabled only as a
-  dev-dependency. New files need the SPDX header and a `PUBLISH_MANIFEST.toml`
-  `new_paths` entry.
+  dev-dependency. New files: `scripts/derivations.py write-publish-manifest`
+  writes the `new_paths` entry or names the missing SPDX header (lint: `--check`).
 - Tests: use cargo-nextest for the engine suite
   (`cargo nextest run -p lean-ctx-engine --lib --locked`, ~2.5 min instead of
   ~12 min with libtest) and filter by module while iterating
@@ -178,9 +197,7 @@ Published artifacts and release rehearsals keep the production `--release`
 profile. Do not use `cargo clean` in the normal edit/build loop. Use one shared
 target directory and the configured job budget across worktrees.
 
-Run direct Unix test commands in a subprocess with `umask 077` so temporary
-fixtures stay private; Make, preflight and CI configure this without changing
-the login shell's umask.
+Unix test binaries run under umask 077 (`rust/.cargo/config.toml` runner).
 
 Do not run `lean-ctx stop` before builds or tests. It unloads the user's global
 proxy and daemon even though Cargo writes only to the worktree's target directory.
@@ -302,11 +319,26 @@ GitHub remote must stay clean: only `main` + `cla-signatures` + max 1 active PR 
 - **Before push**: `git ls-remote --heads github | wc -l` — if >3, clean up first.
 - **No branches without PRs** on GitHub. Either open a PR or keep it local.
 
+## Rules that are checks
+
+Recurring corrections live in scripts, not prose. Use them instead of the raw command:
+
+- MR title on GitLab: `scripts/gl mr-title <iid> <title>` keeps the draft state
+  (an undrafted p5/p43 MR lands); `--undraft` only on an explicit go.
+  `scripts/gl api` refuses an undrafting title PUT.
+- Push: `scripts/dev/push-merge-only.sh` refuses force, amend and rebase of a
+  pushed branch (merge-only house rule).
+- Tests on the shared target: `scripts/dev/cargo-test-expect.py -- test …` fails
+  unless every test the diff adds ran and passed (another worktree's binary
+  otherwise gives a fake green).
+- `scripts/check-agent-rules.sh`: compression markers in added lines, and private
+  Rust helpers used only under a `cfg(unix|windows|target_*|test)` they lack
+  (Windows `-D dead-code`).
+
 ## Compression Safety
 
-lean-ctx shadow-mode compresses file reads. Edit tools (StrReplace, Write) can
-write compression omission markers back to disk as literal text. The pre-commit
-hook blocks such commits.
+Edit tools can write compressed reads back to disk as literal markers;
+`.githooks/pre-commit` and `scripts/check-agent-rules.sh` block them.
 
 **If a commit is blocked or a file looks corrupted:**
 ```bash
@@ -328,6 +360,9 @@ LEAN_CTX_DISABLED=1 sed -i '' 's/old/new/g' <file>        # edit without hooks
   learned or adaptive methods need an A/B result against a simple heuristic.
   Models follow the Embedded Intelligence Principle. Details:
   `skills/leanctx-gateway-delivery/SKILL.md` → "Add capability only with evidence".
+- Changelog: describe the user-visible change in the PR description; a
+  `CHANGELOG.md` `[Unreleased]` entry is welcome. Maintainers carry it into the
+  release notes.
 
 ## Test Policy (single source of truth)
 
@@ -372,7 +407,7 @@ cargo clippy --tests -- -D warnings -A clippy::too_many_lines -A clippy::unwrap_
 cargo fmt --check
 ```
 
-Never judge a run by `| tail`: a single red test scrolls past unnoticed.
+Never judge a run by `| tail`; `scripts/dev/cargo-test-expect.py` judges by exit code.
 Before pushing, `PREFLIGHT_BASE=github/main bash scripts/preflight.sh` runs the
 change-aware fast gate (the pre-push hook runs it too).
 

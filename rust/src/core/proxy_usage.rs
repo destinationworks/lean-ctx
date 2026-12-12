@@ -70,6 +70,12 @@ pub struct ModelUsage {
     /// it has no verified actor/endpoint scope or user-accepted outcome yet.
     #[serde(default)]
     pub response_observations: VecDeque<ResponseObservation>,
+    /// Input tokens the proxy's wire compression removed before forwarding
+    /// (the request-body estimate, bytes / 4). An estimate, not a provider
+    /// count — the verified pair above is the measured one. `serde(default)`
+    /// keeps older files loadable.
+    #[serde(default)]
+    pub saved_tokens: u64,
 }
 
 /// Token/cost sums of the turns that reported a measured provider charge.
@@ -196,6 +202,23 @@ pub struct PersistedUsage {
     /// remains the device total.
     #[serde(default)]
     pub projects: HashMap<String, HashMap<String, ModelUsage>>,
+    /// The same totals per app session (the `x-leanctx-session-id` header a
+    /// launching app sends, see `core::activity::SESSION_HEADER`); only the
+    /// most recently used sessions are kept. Attribution only.
+    #[serde(default)]
+    pub sessions: HashMap<String, SessionUsage>,
+    /// The same totals for turns that carried no (valid) session header —
+    /// the unattributed bucket of the session ledger. Never evicted.
+    #[serde(default)]
+    pub unattributed: SessionUsage,
+}
+
+/// One app session's totals per model and when the proxy last saw it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionUsage {
+    /// Unix seconds of the session's newest turn.
+    pub last_seen: u64,
+    pub models: HashMap<String, ModelUsage>,
 }
 
 /// The model the proxy saw last, with the time it saw it.

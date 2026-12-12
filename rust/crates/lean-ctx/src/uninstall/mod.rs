@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
+
+/// Something uninstall could not remove or clean: one plain line on
+/// stderr (the CLI logs only errors), and counted so the summary never
+/// claims a clean removal.
+macro_rules! leftover {
+    ($($arg:tt)*) => {
+        $crate::uninstall::report_leftover(&format!($($arg)*))
+    };
+}
+
 mod agents;
 mod binary;
 mod parsers;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agents::{
     remove_hook_files, remove_mcp_configs, remove_plan_mode_settings, remove_project_agent_files,
@@ -16,9 +27,21 @@ pub(super) fn backup_before_modify(path: &Path, dry_run: bool) {
         return;
     }
     if path.exists() {
+        // GHSA-x992-2945-crwx: a cloned repository can ship
+        // `<file>.lean-ctx.bak` as a symlink; never write the backup through it.
         let bak = bak_path_for(path);
-        let _ = fs::copy(path, &bak);
+        if let Ok(bytes) = fs::read(path) {
+            let _ = lean_ctx::config_io::write_backup_nofollow(path, &bak, &bytes);
+        }
     }
+}
+
+/// What this run left in place (see [`leftover!`]).
+static LEFTOVERS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn report_leftover(message: &str) {
+    LEFTOVERS.fetch_add(1, Ordering::Relaxed);
+    eprintln!("  ! {message}");
 }
 
 pub fn bak_path_for(path: &Path) -> PathBuf {
@@ -76,6 +99,19 @@ pub(super) fn safe_write(path: &Path, content: &str, dry_run: bool) -> Result<()
     }
     fs::write(path, content)?;
     // If we successfully wrote the cleaned file, the backup is no longer needed.
+    cleanup_bak(path);
+    Ok(())
+}
+
+/// Rewrite a rules file only if not in dry-run mode: atomically (temp file +
+/// rename), owner-only, and through a symlink only when it stays within
+/// `$HOME` — the writer setup uses. The caller already took the
+/// `.lean-ctx.bak` copy, which goes once the write succeeded.
+pub(super) fn safe_write_rules(path: &Path, content: &str, dry_run: bool) -> Result<(), String> {
+    if dry_run {
+        return Ok(());
+    }
+    lean_ctx::config_io::write_atomic(path, content)?;
     cleanup_bak(path);
     Ok(())
 }
@@ -156,11 +192,17 @@ pub fn parse_args(rest: &[String]) -> Result<(bool, bool, bool), String> {
 // Main entry
 // ---------------------------------------------------------------------------
 
-pub fn run(dry_run: bool, keep_config: bool, keep_binary: bool) {
+/// Returns whether the uninstall finished: `false` when items were left
+/// (or the home directory is unknown), so the command exits non-zero.
+#[must_use]
+pub fn run(dry_run: bool, keep_config: bool, keep_binary: bool) -> bool {
     let Some(home) = dirs::home_dir() else {
-        tracing::warn!("Could not determine home directory");
-        return;
+        eprintln!(
+            "lean-ctx uninstall: could not determine the home directory; nothing was removed."
+        );
+        return false;
     };
+    LEFTOVERS.store(0, Ordering::Relaxed);
 
     let mode_label = if keep_config {
         "uninstall --keep-config"
@@ -218,6 +260,8 @@ pub fn run(dry_run: bool, keep_config: bool, keep_binary: bool) {
         // autostart entry from daemon/proxy. Without this it survives uninstall and
         // keeps relaunching the now-deleted binary every 6h. remove_schedule() is the
         // same idempotent routine used elsewhere (macOS/Linux/Windows aware).
+        // Another instance's schedule (the default install's) is left
+        // alone on purpose: not a leftover of this uninstall.
         let had_schedule = lean_ctx::core::update_scheduler::schedule_status().enabled;
         match lean_ctx::core::update_scheduler::remove_schedule() {
             Ok(()) if had_schedule => {
@@ -225,7 +269,13 @@ pub fn run(dry_run: bool, keep_config: bool, keep_binary: bool) {
                 removed_any = true;
             }
             Ok(()) => {}
-            Err(e) => tracing::warn!("Failed to remove auto-update schedule: {e}"),
+            Err(_) if !lean_ctx::daemon_autostart::controls_user_services() => {
+                println!(
+                    "  · Auto-update schedule: {}",
+                    lean_ctx::daemon_autostart::not_this_instance_message()
+                );
+            }
+            Err(e) => leftover!("Failed to remove auto-update schedule: {e}"),
         }
     }
 
@@ -247,46 +297,83 @@ pub fn run(dry_run: bool, keep_config: bool, keep_binary: bool) {
 
     println!();
 
-    if removed_any {
-        println!("  ──────────────────────────────────");
-        if dry_run {
-            println!(
-                "  The above changes WOULD be applied.\n  Run `lean-ctx {mode_label}` to execute.\n"
-            );
-        } else if keep_config {
-            println!(
-                "  Runtime data removed. MCP configs preserved for reinstall.\n  \
-                 Reinstall with: cargo install lean-ctx\n"
-            );
-        } else {
-            println!(
-                "  lean-ctx fully removed. Restart your shell to drop stale aliases.\n  \
-                 Verify with: command -v lean-ctx   # should print nothing\n"
-            );
-        }
-    } else {
-        println!("  Nothing to remove — lean-ctx was not configured.\n");
+    let leftovers = LEFTOVERS.swap(0, Ordering::Relaxed);
+    for line in summary_lines(removed_any, leftovers, dry_run, keep_config, mode_label) {
+        println!("{line}");
     }
+    finished(leftovers, dry_run)
+}
+
+/// A preview always finishes; a real run only when nothing was left.
+fn finished(leftovers: usize, dry_run: bool) -> bool {
+    dry_run || leftovers == 0
+}
+
+/// The closing block. Any leftover (a file it could not clean or remove)
+/// replaces the success words: uninstall never claims a clean removal it
+/// did not do.
+fn summary_lines(
+    removed_any: bool,
+    leftovers: usize,
+    dry_run: bool,
+    keep_config: bool,
+    mode_label: &str,
+) -> Vec<String> {
+    let rule = "  ──────────────────────────────────".to_string();
+    if !dry_run && leftovers > 0 {
+        let what = if leftovers == 1 { "item" } else { "items" };
+        return vec![
+            rule,
+            format!(
+                "  lean-ctx was NOT fully removed: {leftovers} {what} could not be cleaned (listed above).\n  \
+                 Fix them (permissions, open files) and run `lean-ctx {mode_label}` again.\n"
+            ),
+        ];
+    }
+    if !removed_any {
+        return vec!["  Nothing to remove — lean-ctx was not configured.\n".into()];
+    }
+    let done = if dry_run {
+        format!(
+            "  The above changes WOULD be applied.\n  Run `lean-ctx {mode_label}` to execute.\n"
+        )
+    } else if keep_config {
+        "  Runtime data removed. MCP configs preserved for reinstall.\n  \
+         Reinstall with: cargo install lean-ctx\n"
+            .into()
+    } else {
+        "  lean-ctx fully removed. Restart your shell to drop stale aliases.\n  \
+         Verify with: command -v lean-ctx   # should print nothing\n"
+            .into()
+    };
+    vec![rule, done]
 }
 
 // ---------------------------------------------------------------------------
 // Marked block removal (for AGENTS.md, SharedMarkdown)
 // ---------------------------------------------------------------------------
 
+/// Remove the block from the `start` marker line through the first `end`
+/// marker line after it. Markers count only as whole lines (GL #1158): a
+/// marker quoted inside user prose is user text, and without an end line
+/// after the start the content is returned unchanged.
 pub(super) fn remove_marked_block(content: &str, start: &str, end: &str) -> String {
-    let s = content.find(start);
-    let e = content.find(end);
-    match (s, e) {
-        (Some(si), Some(ei)) if ei >= si => {
-            let after_end = ei + end.len();
+    use lean_ctx::marked_block::marker_line_span;
+    let span = marker_line_span(content, start).and_then(|(si, after_start)| {
+        marker_line_span(&content[after_start..], end).map(|(_, e)| (si, after_start + e))
+    });
+    match span {
+        Some((si, after_end)) => {
             let before = &content[..si];
             let after = &content[after_end..];
             let mut out = String::new();
-            out.push_str(before.trim_end_matches('\n'));
+            // `\r` too: in a CRLF file a `\n`-only trim stops at the `\r`,
+            // and every install/uninstall cycle would add blank lines.
+            out.push_str(before.trim_end_matches(['\r', '\n']));
             out.push('\n');
             if !after.trim().is_empty() {
                 out.push('\n');
-                out.push_str(after.trim_start_matches('\n'));
+                out.push_str(after.trim_start_matches(['\r', '\n']));
             }
             out
         }
@@ -340,7 +427,7 @@ fn remove_skill_dirs(home: &Path, dry_run: bool) -> bool {
             println!("  Would remove {name} skill directory");
             removed = true;
         } else if let Err(e) = fs::remove_dir_all(dir) {
-            tracing::warn!("Failed to remove {name} skill dir: {e}");
+            leftover!("Failed to remove {name} skill dir: {e}");
         } else {
             println!("  ✓ {name} skill directory removed");
             removed = true;
@@ -417,7 +504,7 @@ fn remove_data_dir(home: &Path, dry_run: bool) -> bool {
                 println!("  ✓ Data directory removed ({short})");
                 removed = true;
             }
-            Err(e) => tracing::warn!("Failed to remove {short}: {e}"),
+            Err(e) => leftover!("Failed to remove {short}: {e}"),
         }
     }
 
@@ -490,6 +577,7 @@ fn scan_dirs(home: &Path) -> Vec<PathBuf> {
         home.join(".trae"),
         home.join(".codewhale"),
         home.join(".deepseek"),
+        lean_ctx::core::editor_registry::muse_config_dir(home),
         home.join(".aws/amazonq"),
         home.join(".kiro"),
         home.join(".kiro/settings"),
@@ -685,6 +773,47 @@ mod tests {
         list.iter().map(|s| (*s).to_string()).collect()
     }
 
+    /// MR !569 review: the CLI logs only errors, so a file uninstall could
+    /// not clean is a plain line and the summary never claims success.
+    #[test]
+    fn uninstall_with_leftovers_does_not_claim_a_full_removal() {
+        let clean = summary_lines(true, 0, false, false, "uninstall").join("\n");
+        assert!(clean.contains("lean-ctx fully removed"));
+        let left = summary_lines(true, 2, false, false, "uninstall").join("\n");
+        assert!(!left.contains("lean-ctx fully removed"), "{left}");
+        assert!(left.contains("NOT fully removed: 2 items"), "{left}");
+        let kept = summary_lines(true, 1, false, true, "uninstall --keep-config").join("\n");
+        assert!(!kept.contains("Runtime data removed"), "{kept}");
+        assert!(kept.contains("1 item could not"), "{kept}");
+        // Nothing removed but something left: still not "nothing to remove".
+        let none = summary_lines(false, 1, false, false, "uninstall").join("\n");
+        assert!(!none.contains("Nothing to remove"), "{none}");
+        // The uninstall sources report failures through `leftover!`, not
+        // through a WARN log record the CLI level hides.
+        for (name, source) in [
+            ("agents.rs", include_str!("agents.rs").replace("\r\n", "\n")),
+            ("binary.rs", include_str!("binary.rs").replace("\r\n", "\n")),
+            (
+                "shell_init.rs",
+                include_str!("../cli/shell_init.rs").replace("\r\n", "\n"),
+            ),
+        ] {
+            assert!(!source.contains("tracing::warn!"), "{name}");
+        }
+        // Items left: the command exits non-zero after the summary.
+        assert!(finished(0, false));
+        assert!(!finished(2, false));
+        assert!(finished(2, true));
+        let dispatch = include_str!("../cli/dispatch/mod.rs").replace("\r\n", "\n");
+        assert!(
+            dispatch.contains("if !uninstall::run(dry_run, keep_config, keep_binary) {\n                            std::process::exit(1);"),
+            "uninstall exits 0 with items left"
+        );
+        let before = LEFTOVERS.load(Ordering::Relaxed);
+        report_leftover("test leftover");
+        assert!(LEFTOVERS.load(Ordering::Relaxed) > before);
+    }
+
     #[test]
     fn parse_args_accepts_known_flags_and_rejects_typos() {
         assert_eq!(parse_args(&[]), Ok((false, false, false)));
@@ -698,6 +827,166 @@ mod tests {
             assert!(err.contains("nothing was removed"), "{err}");
             assert!(err.contains("lean-ctx uninstall --help"), "{err}");
         }
+    }
+
+    #[test]
+    fn remove_rules_files_cleans_loaded_and_legacy_pi_antigravity_codex_rules() {
+        let _lock = lean_ctx::core::data_dir::test_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let _pi = lean_ctx::test_env::EnvVarGuard::set(
+            "PI_CODING_AGENT_DIR",
+            home.join("custom-pi").to_string_lossy().as_ref(),
+        );
+        let _codex = lean_ctx::test_env::EnvVarGuard::set(
+            "CODEX_HOME",
+            home.join(".codex").to_string_lossy().as_ref(),
+        );
+        let block = format!(
+            "{}\nrules\n{}\n",
+            lean_ctx::core::rules_canonical::START_MARK,
+            lean_ctx::core::rules_canonical::END_MARK
+        );
+        let write = |rel: &str, body: &str| {
+            let path = home.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        // Setup ran with the default Pi dir; uninstall sees the override too.
+        write(".pi/agent/AGENTS.md", &format!("# Mine\n\n{block}"));
+        write("custom-pi/AGENTS.md", &block);
+        write(".gemini/AGENTS.md", &block);
+        write(
+            ".gemini/config/rules/lean-ctx.md",
+            &format!("---\ntrigger: always_on\n---\n\n{block}"),
+        );
+        write(".codex/instructions.md", &block);
+        write(".pi/rules/lean-ctx.md", &format!("lean-ctx\n{block}"));
+        write(
+            ".gemini/antigravity/rules/lean-ctx.md",
+            &format!("lean-ctx\n{block}"),
+        );
+
+        assert!(remove_rules_files(home, false));
+
+        let pi = std::fs::read_to_string(home.join(".pi/agent/AGENTS.md")).unwrap();
+        assert_eq!(pi.trim(), "# Mine", "Pi user content survives: {pi}");
+        for gone in [
+            ".gemini/AGENTS.md",
+            "custom-pi/AGENTS.md",
+            ".gemini/config/rules/lean-ctx.md",
+            ".codex/instructions.md",
+            ".pi/rules/lean-ctx.md",
+            ".gemini/antigravity/rules/lean-ctx.md",
+        ] {
+            assert!(!home.join(gone).exists(), "{gone} must be removed");
+        }
+    }
+
+    /// Antigravity's `~/.gemini/AGENTS.md` only ever held a marked block, so
+    /// a pre-v13 heading plus a quoted end marker in the user's own text is
+    /// not a lean-ctx block and stays.
+    #[test]
+    fn marker_only_shared_file_ignores_heading_and_quoted_end_marker() {
+        let _lock = lean_ctx::core::data_dir::test_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(".gemini/AGENTS.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mine = format!(
+            "# Context Engineering Layer\nMy notes on lean-ctx: its block ends with `{}`.\n\n## Keep\nthis\n",
+            lean_ctx::core::rules_canonical::END_MARK
+        );
+        std::fs::write(&path, &mine).unwrap();
+
+        remove_rules_files(home, false);
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+    }
+
+    /// A shared file whose lean-ctx block lost its end line keeps every
+    /// byte: the block's extent is unknown, and the user's text after the
+    /// start marker would otherwise go together with the backup.
+    #[test]
+    fn shared_file_with_unterminated_block_is_left_untouched() {
+        let _lock = lean_ctx::core::data_dir::test_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let _codex = lean_ctx::test_env::EnvVarGuard::set(
+            "CODEX_HOME",
+            home.join(".codex").to_string_lossy().as_ref(),
+        );
+        let path = home.join(".config/opencode/AGENTS.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mine = format!(
+            "# Mine\nintro\n{}\nold rule\n\nMy own paragraph\nkeep me\n## My heading\ntail\n",
+            lean_ctx::core::rules_canonical::START_MARK
+        );
+        std::fs::write(&path, &mine).unwrap();
+
+        remove_rules_files(home, false);
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+    }
+
+    /// Setup appends the shared block to a CRLF file; uninstall must give
+    /// back the exact bytes, so repeated cycles do not grow blank lines.
+    #[test]
+    fn crlf_shared_file_install_uninstall_round_trip_is_byte_stable() {
+        let _lock = lean_ctx::core::data_dir::test_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let _codex = lean_ctx::test_env::EnvVarGuard::set(
+            "CODEX_HOME",
+            home.join(".codex").to_string_lossy().as_ref(),
+        );
+        let path = home.join(".config/opencode/AGENTS.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "# Mine\r\nnotes\r\n\r\n## After\r\nkeep\r\n";
+        let fresh = lean_ctx::rules_inject::rules_shared_content();
+        std::fs::write(&path, original).unwrap();
+
+        for _ in 0..2 {
+            let current = std::fs::read_to_string(&path).unwrap();
+            let installed =
+                lean_ctx::core::rules_canonical::RulesFile::parse(&current).merged_with(&fresh);
+            std::fs::write(&path, installed).unwrap();
+            remove_rules_files(home, false);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    /// A dedicated rules file is deleted only for the lean-ctx marker line;
+    /// the user's notes beside the block survive, and a file that merely
+    /// mentions lean-ctx is not ours.
+    #[test]
+    fn dedicated_rules_file_needs_the_marker_line_and_keeps_user_notes() {
+        let _lock = lean_ctx::core::data_dir::test_env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join(".cline/rules");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mention = dir.join("lean-ctx.md");
+        std::fs::write(&mention, "# My lean-ctx cheat sheet\n").unwrap();
+        let roo = home.join(".roo/rules/lean-ctx.md");
+        std::fs::create_dir_all(roo.parent().unwrap()).unwrap();
+        std::fs::write(
+            &roo,
+            format!(
+                "# My notes\n\n{}\nrules\n{}\n",
+                lean_ctx::core::rules_canonical::START_MARK,
+                lean_ctx::core::rules_canonical::END_MARK
+            ),
+        )
+        .unwrap();
+
+        remove_rules_files(home, false);
+
+        assert_eq!(
+            std::fs::read_to_string(&mention).unwrap(),
+            "# My lean-ctx cheat sheet\n"
+        );
+        assert_eq!(std::fs::read_to_string(&roo).unwrap(), "# My notes\n");
     }
 
     #[test]

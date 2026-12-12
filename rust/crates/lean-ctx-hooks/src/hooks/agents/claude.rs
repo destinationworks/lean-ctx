@@ -479,9 +479,12 @@ pub(super) fn is_lean_ctx_command_for(hook: &serde_json::Value, action: &str) ->
     if hook.get("type").and_then(|t| t.as_str()) != Some("command") {
         return false;
     }
-    let Some(cmd) = hook.get("command").and_then(|c| c.as_str()) else {
+    // Exec form (`command` + `args`, written on Windows for a binary path with a space)
+    // reads as the equivalent quoted command line.
+    let Some(cmd) = crate::hooks::hook_command_line(hook) else {
         return false;
     };
+    let cmd = cmd.as_str();
     if !cmd.contains("lean-ctx") {
         return false;
     }
@@ -532,6 +535,53 @@ pub(super) fn strip_lean_ctx_hooks(pre_arr: &mut Vec<serde_json::Value>, action:
     });
 }
 
+/// The lean-ctx `PreToolUse` actions that fail open on their own (15 s
+/// internal budget, any error → no decision).
+const FAIL_OPEN_PRE_ACTIONS: &[&str] = &["hook rewrite", "hook redirect", "hook rewrite-enforce"];
+
+/// Mark every lean-ctx `PreToolUse` hook `"onFailure": "continue"`.
+///
+/// Outside Code Mode a hook that cannot start or crashes is a non-blocking
+/// error and the tool call goes ahead. In Code Mode the same failure refuses
+/// the call unless the hook says `continue` (Claude Code 2.1.295+; older
+/// versions ignore the field). Setting it keeps one contract in both modes:
+/// a broken lean-ctx install never stops the agent's tools. Other hooks and a
+/// user's own `onFailure` on a non-lean-ctx hook are untouched.
+pub(super) fn fail_open_pre_hooks(pre_arr: &mut [serde_json::Value]) {
+    for hook in pre_arr
+        .iter_mut()
+        .filter_map(|g| g.get_mut("hooks").and_then(|h| h.as_array_mut()))
+        .flatten()
+    {
+        if FAIL_OPEN_PRE_ACTIONS
+            .iter()
+            .any(|action| is_lean_ctx_command_for(hook, action))
+            && let Some(obj) = hook.as_object_mut()
+        {
+            obj.insert("onFailure".to_string(), serde_json::json!("continue"));
+        }
+    }
+}
+
+/// Whether `settings` holds a lean-ctx `PreToolUse` hook without
+/// `"onFailure": "continue"` — written by a version before
+/// [`fail_open_pre_hooks`]; in Code Mode its failure would refuse tool calls.
+pub(super) fn has_blocking_pre_hook(settings: &serde_json::Value) -> bool {
+    settings
+        .pointer("/hooks/PreToolUse")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.get("hooks").and_then(|h| h.as_array()))
+        .flatten()
+        .any(|hook| {
+            FAIL_OPEN_PRE_ACTIONS
+                .iter()
+                .any(|action| is_lean_ctx_command_for(hook, action))
+                && hook.get("onFailure").and_then(|v| v.as_str()) != Some("continue")
+        })
+}
+
 /// Ensure exactly one lean-ctx hook for `command`'s action exists under `matcher`.
 ///
 /// Earlier versions deduped on the *full* command string, but `resolve_binary_path()` renders
@@ -548,7 +598,7 @@ pub(super) fn ensure_command_hook(
 ) {
     strip_lean_ctx_hooks(pre_arr, lean_ctx_action_token(command));
 
-    let desired = serde_json::json!({ "type": "command", "command": command });
+    let desired = crate::hooks::claude_command_hook(command);
     if let Some(group) = pre_arr
         .iter_mut()
         .find(|g| g.get("matcher").and_then(|m| m.as_str()) == Some(matcher))
@@ -574,65 +624,104 @@ fn ensure_claude_observe_hooks(
     hooks_obj: &mut serde_json::Map<String, serde_json::Value>,
     observe_cmd: &str,
 ) {
-    let observe_hook = serde_json::json!([{
-        "matcher": ".*",
-        "hooks": [{ "type": "command", "command": observe_cmd }]
-    }]);
+    ensure_observe_on_events(
+        hooks_obj,
+        observe_cmd,
+        &[
+            "PostToolUse",
+            "UserPromptSubmit",
+            "Stop",
+            "PreCompact",
+            "SessionStart",
+            "SessionEnd",
+        ],
+    );
+}
 
-    let observe_events = [
-        "PostToolUse",
-        "UserPromptSubmit",
-        "Stop",
-        "PreCompact",
-        "SessionStart",
-        "SessionEnd",
-    ];
-
-    for event in observe_events {
+/// Ensure each event in `events` runs the lean-ctx observe hook as currently rendered.
+///
+/// An event that already carries exactly this hook is left alone. A lean-ctx observe hook in
+/// another rendering (an older binary path, or an unquoted path with a space that the host
+/// splits) is replaced, so `init`/`update` heal it. A user's own command that merely ends in
+/// `hook observe` keeps the event untouched, as before.
+pub(super) fn ensure_observe_on_events(
+    hooks_obj: &mut serde_json::Map<String, serde_json::Value>,
+    observe_cmd: &str,
+    events: &[&str],
+) {
+    let desired = crate::hooks::claude_command_hook(observe_cmd);
+    let same_hook = |hook: &serde_json::Value| {
+        hook.get("command") == desired.get("command") && hook.get("args") == desired.get("args")
+    };
+    for event in events {
         let entry = hooks_obj
-            .entry(event.to_string())
+            .entry((*event).to_string())
             .or_insert_with(|| serde_json::json!([]));
-
-        if let Some(arr) = entry.as_array() {
-            let already = arr.iter().any(|group| {
-                group
-                    .get("hooks")
-                    .and_then(|h| h.as_array())
-                    .is_some_and(|hooks| {
-                        hooks.iter().any(|hook| {
-                            hook.get("command")
-                                .and_then(|c| c.as_str())
-                                .is_some_and(|c| c.contains("hook observe"))
-                        })
-                    })
-            });
-            if already {
-                continue;
-            }
+        if !entry.is_array() {
+            *entry = serde_json::json!([]);
         }
-
-        if let Some(arr) = entry.as_array_mut() {
-            arr.push(serde_json::json!({
-                "matcher": ".*",
-                "hooks": [{ "type": "command", "command": observe_cmd }]
-            }));
-        } else {
-            *entry = observe_hook.clone();
+        let Some(arr) = entry.as_array_mut() else {
+            continue;
+        };
+        let hooks_of = |group: &serde_json::Value| {
+            group
+                .get("hooks")
+                .and_then(|h| h.as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let all: Vec<serde_json::Value> = arr.iter().flat_map(hooks_of).collect();
+        if all.iter().any(same_hook) {
+            continue;
         }
+        if all
+            .iter()
+            .any(|h| is_lean_ctx_command_for(h, "hook observe"))
+        {
+            strip_lean_ctx_hooks(arr, "hook observe");
+        } else if all
+            .iter()
+            .any(|h| crate::hooks::hook_command_line(h).is_some_and(|c| c.contains("hook observe")))
+        {
+            continue;
+        }
+        arr.push(serde_json::json!({ "matcher": ".*", "hooks": [desired.clone()] }));
     }
 }
 
+fn desired_pretooluse(
+    bash_matcher: &str,
+    rewrite_cmd: &str,
+    redirect_cmd: &str,
+) -> serde_json::Value {
+    let mut pre = vec![
+        serde_json::json!({
+            "matcher": bash_matcher,
+            "hooks": [crate::hooks::claude_command_hook(rewrite_cmd)]
+        }),
+        serde_json::json!({
+            "matcher": REDIRECT_MATCHER,
+            "hooks": [crate::hooks::claude_command_hook(redirect_cmd)]
+        }),
+    ];
+    fail_open_pre_hooks(&mut pre);
+    serde_json::Value::Array(pre)
+}
+
 pub(crate) fn install_claude_hook_config(home: &std::path::Path) {
+    if crate::hooks::refuses_transient_hook_binary(home) {
+        return;
+    }
     if super::claude_governor::is_installed(home) {
         return super::claude_governor::refresh(home);
     }
     let hooks_dir = lean_ctx::core::editor_registry::claude_state_dir(home).join("hooks");
     let binary = resolve_hook_command_binary();
 
-    let rewrite_cmd = format!("{binary} hook rewrite");
-    let redirect_cmd = format!("{binary} hook redirect");
-    let observe_cmd = format!("{binary} hook observe");
-    let read_dedup_cmd = format!("{binary} hook read-dedup");
+    let rewrite_cmd = crate::hooks::hook_shell_command(&binary, "rewrite");
+    let redirect_cmd = crate::hooks::hook_shell_command(&binary, "redirect");
+    let observe_cmd = crate::hooks::hook_shell_command(&binary, "observe");
+    let read_dedup_cmd = crate::hooks::hook_shell_command(&binary, "read-dedup");
 
     let settings_path =
         lean_ctx::core::editor_registry::claude_state_dir(home).join("settings.json");
@@ -648,22 +737,7 @@ pub(crate) fn install_claude_hook_config(home: &std::path::Path) {
         "Bash"
     };
 
-    let desired_pretooluse = serde_json::json!([
-        {
-            "matcher": bash_matcher,
-            "hooks": [{
-                "type": "command",
-                "command": rewrite_cmd
-            }]
-        },
-        {
-            "matcher": REDIRECT_MATCHER,
-            "hooks": [{
-                "type": "command",
-                "command": redirect_cmd
-            }]
-        }
-    ]);
+    let desired_pretooluse = desired_pretooluse(bash_matcher, &rewrite_cmd, &redirect_cmd);
 
     if !settings_content.trim().is_empty()
         && let Err(error) = lean_ctx::core::jsonc::parse_jsonc(&settings_content)
@@ -673,6 +747,12 @@ pub(crate) fn install_claude_hook_config(home: &std::path::Path) {
     if settings_content.trim().is_empty() {
         let mut hook_map = serde_json::Map::new();
         hook_map.insert("PreToolUse".to_string(), desired_pretooluse);
+        super::governor_hosts::ensure_write_guard(
+            &mut hook_map,
+            "PreToolUse",
+            super::governor_hosts::CLAUDE_WRITE_MATCHER,
+            None,
+        );
         ensure_claude_observe_hooks(&mut hook_map, &observe_cmd);
         ensure_read_dedup_hook(&mut hook_map, &read_dedup_cmd);
         let hook_entry = serde_json::json!({ "hooks": serde_json::Value::Object(hook_map) });
@@ -693,7 +773,14 @@ pub(crate) fn install_claude_hook_config(home: &std::path::Path) {
                 if let Some(pre_arr) = pre.as_array_mut() {
                     ensure_bash_rewrite_hook(pre_arr, bash_matcher, &rewrite_cmd, home);
                     ensure_command_hook(pre_arr, REDIRECT_MATCHER, &redirect_cmd);
+                    fail_open_pre_hooks(pre_arr);
                 }
+                super::governor_hosts::ensure_write_guard(
+                    hooks_obj,
+                    "PreToolUse",
+                    super::governor_hosts::CLAUDE_WRITE_MATCHER,
+                    None,
+                );
                 ensure_claude_observe_hooks(hooks_obj, &observe_cmd);
                 ensure_read_dedup_hook(hooks_obj, &read_dedup_cmd);
             }
@@ -712,10 +799,10 @@ pub(crate) fn install_claude_hook_config(home: &std::path::Path) {
 
 pub(crate) fn install_claude_project_hooks(cwd: &std::path::Path) {
     let binary = resolve_hook_command_binary();
-    let rewrite_cmd = format!("{binary} hook rewrite");
-    let redirect_cmd = format!("{binary} hook redirect");
-    let observe_cmd = format!("{binary} hook observe");
-    let read_dedup_cmd = format!("{binary} hook read-dedup");
+    let rewrite_cmd = crate::hooks::hook_shell_command(&binary, "rewrite");
+    let redirect_cmd = crate::hooks::hook_shell_command(&binary, "redirect");
+    let observe_cmd = crate::hooks::hook_shell_command(&binary, "observe");
+    let read_dedup_cmd = crate::hooks::hook_shell_command(&binary, "read-dedup");
 
     let settings_path = cwd.join(".claude").join("settings.local.json");
     let _ = std::fs::create_dir_all(cwd.join(".claude"));
@@ -727,22 +814,7 @@ pub(crate) fn install_claude_project_hooks(cwd: &std::path::Path) {
         "Bash"
     };
 
-    let desired_pretooluse = serde_json::json!([
-        {
-            "matcher": bash_matcher,
-            "hooks": [{
-                "type": "command",
-                "command": rewrite_cmd
-            }]
-        },
-        {
-            "matcher": REDIRECT_MATCHER,
-            "hooks": [{
-                "type": "command",
-                "command": redirect_cmd
-            }]
-        }
-    ]);
+    let desired_pretooluse = desired_pretooluse(bash_matcher, &rewrite_cmd, &redirect_cmd);
 
     if !existing.trim().is_empty()
         && let Err(error) = lean_ctx::core::jsonc::parse_jsonc(&existing)
@@ -775,6 +847,7 @@ pub(crate) fn install_claude_project_hooks(cwd: &std::path::Path) {
                     let home = lean_ctx::core::home::resolve_home_dir().unwrap_or_default();
                     ensure_bash_rewrite_hook(pre_arr, bash_matcher, &rewrite_cmd, &home);
                     ensure_command_hook(pre_arr, REDIRECT_MATCHER, &redirect_cmd);
+                    fail_open_pre_hooks(pre_arr);
                 }
                 ensure_claude_project_observe_hooks(hooks_obj, &observe_cmd);
                 ensure_read_dedup_hook(hooks_obj, &read_dedup_cmd);
@@ -795,42 +868,11 @@ fn ensure_claude_project_observe_hooks(
     hooks_obj: &mut serde_json::Map<String, serde_json::Value>,
     observe_cmd: &str,
 ) {
-    let project_events = ["PostToolUse", "UserPromptSubmit", "Stop", "PreCompact"];
-    for event in project_events {
-        let entry = hooks_obj
-            .entry(event.to_string())
-            .or_insert_with(|| serde_json::json!([]));
-
-        if let Some(arr) = entry.as_array() {
-            let already = arr.iter().any(|group| {
-                group
-                    .get("hooks")
-                    .and_then(|h| h.as_array())
-                    .is_some_and(|hooks| {
-                        hooks.iter().any(|hook| {
-                            hook.get("command")
-                                .and_then(|c| c.as_str())
-                                .is_some_and(|c| c.contains("hook observe"))
-                        })
-                    })
-            });
-            if already {
-                continue;
-            }
-        }
-
-        if let Some(arr) = entry.as_array_mut() {
-            arr.push(serde_json::json!({
-                "matcher": ".*",
-                "hooks": [{ "type": "command", "command": observe_cmd }]
-            }));
-        } else {
-            *entry = serde_json::json!([{
-                "matcher": ".*",
-                "hooks": [{ "type": "command", "command": observe_cmd }]
-            }]);
-        }
-    }
+    ensure_observe_on_events(
+        hooks_obj,
+        observe_cmd,
+        &["PostToolUse", "UserPromptSubmit", "Stop", "PreCompact"],
+    );
 }
 
 #[cfg(test)]

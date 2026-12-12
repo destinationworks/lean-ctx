@@ -106,7 +106,7 @@ pub(crate) fn refresh_if_installed(agent: &str, home: &Path) -> bool {
 /// the standard rules so a revert removes only its own text.
 pub(crate) const GOVERNOR_MARKER: &str = "<!-- lean-ctx-governor-v1 -->";
 
-const LINE_FULL: &str = "lean-ctx keeps native Read/Bash results lossless; an identical repeat may show `[unchanged …]` (the full result is earlier in this conversation).";
+const LINE_FULL: &str = "lean-ctx keeps file reads lossless. Long shell output may be cut; its `[lean-ctx: …]` marker names the full copy to open with your file-read tool. An identical repeat may show `[unchanged …]` (the full result is earlier in this conversation).";
 const LINE_ENFORCE: &str = "lean-ctx checks native shell commands against its allowlist; tool results stay native and unchanged.";
 const LINE_COMPOSE: &str = "Ranked files with source for a task: `lean-ctx call ctx_compose --project-root \"$PWD\" --json '{\"task\":\"…\"}'`.";
 
@@ -220,6 +220,36 @@ pub(super) fn event_array<'a>(
     }
 }
 
+/// Native write tools routed to `hook write-guard`, per host dialect: a
+/// native write must not reconfigure LeanCTX or the host's hooks. Standard
+/// and governor setups register the same entry.
+pub(crate) const CLAUDE_WRITE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit";
+pub(crate) const CODEX_WRITE_MATCHER: &str = "apply_patch|Edit|Write";
+pub(crate) const CURSOR_WRITE_MATCHER: &str = "Write|Delete|Edit|StrReplace|MultiEdit|EditNotebook";
+pub(crate) const GEMINI_WRITE_MATCHER: &str = "write_file|replace|edit";
+
+/// `hook write-guard` with the binary quoted when its path holds a space, as
+/// every other hook command: PowerShell splits `…/Author Software/…` otherwise.
+pub(super) fn write_guard_command() -> String {
+    crate::hooks::hook_shell_command(&super::super::resolve_hook_command_binary(), "write-guard")
+}
+
+/// Claude-dialect: exactly one `hook write-guard` entry under `matcher` in
+/// `hooks[event]`.
+pub(super) fn ensure_write_guard(
+    hooks: &mut serde_json::Map<String, serde_json::Value>,
+    event: &str,
+    matcher: &str,
+    timeout: Option<u64>,
+) {
+    ensure_group_hook(
+        event_array(hooks, event),
+        matcher,
+        &write_guard_command(),
+        timeout,
+    );
+}
+
 /// Drop empty event arrays.
 pub(super) fn prune_empty_events(hooks: &mut serde_json::Map<String, serde_json::Value>) {
     hooks.retain(|_, v| v.as_array().is_none_or(|a| !a.is_empty()));
@@ -250,12 +280,17 @@ pub(super) fn ensure_group_hook(
     let Some(timeout) = timeout else {
         return;
     };
+    // Matched as written: on Windows a quoted binary becomes exec form
+    // (`command` the program, `args` the rest), so compare command and args.
+    let desired = crate::hooks::claude_command_hook(command);
     let hook = arr
         .iter_mut()
         .filter(|g| g.get("matcher").and_then(|m| m.as_str()) == Some(matcher))
         .filter_map(|g| g.get_mut("hooks").and_then(|h| h.as_array_mut()))
         .flatten()
-        .find(|h| h.get("command").and_then(|c| c.as_str()) == Some(command));
+        .find(|h| {
+            h.get("command") == desired.get("command") && h.get("args") == desired.get("args")
+        });
     if let Some(obj) = hook.and_then(|h| h.as_object_mut()) {
         obj.insert("timeout".to_string(), serde_json::json!(timeout));
     }

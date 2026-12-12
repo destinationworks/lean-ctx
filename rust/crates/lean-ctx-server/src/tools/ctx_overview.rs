@@ -49,9 +49,9 @@ pub fn handle(
         // from sources: each is acquired once, through the admitted reader.
         let mut sources = OverviewSources::new(&project_root);
         let mut relevance = compute_relevance(gp, &task_files, &task_keywords);
-        lean_ctx::core::git_signals::apply_boost(&mut relevance, &project_root);
+        lean_ctx_ext::core::git_signals::apply_boost(&mut relevance, &project_root);
         lean_ctx::core::diagnostics_store::apply_boost(&mut relevance);
-        lean_ctx::core::editor_signal::apply_boost(&mut relevance);
+        lean_ctx_ext::core::editor_signal::apply_boost(&mut relevance);
 
         output.push(format!(
             "PROJECT OVERVIEW  {} files  task-filtered",
@@ -68,7 +68,7 @@ pub fn handle(
 
         if !high.is_empty() {
             use lean_ctx::core::context_field::{ContextItemId, ContextKind, ViewCosts};
-            use lean_ctx::core::context_handles::HandleRegistry;
+            use lean_ctx_ext::core::context_handles::HandleRegistry;
 
             let mut handle_reg = HandleRegistry::new();
             output.push("▸ DIRECTLY RELEVANT (use ctx_read or ctx_expand @ref):".to_string());
@@ -151,14 +151,15 @@ pub fn handle(
                     SourceFacts::Withheld | SourceFacts::Unavailable => None,
                 })
                 .collect();
-            let briefing = lean_ctx::core::task_briefing::build_briefing(task_desc, &file_context);
+            let briefing =
+                lean_ctx_ext::core::task_briefing::build_briefing(task_desc, &file_context);
             // #1763: the OUTPUT-HINT line shapes the assistant's answer. It is
             // a behaviour nudge riding on a retrieval result, so it obeys the
             // same `behavior_nudges = "off"` switch as every other nudge.
             let include_output_hint =
                 lean_ctx::core::config::Config::load().behavior_nudges != "off";
             output.push(String::new());
-            output.push(lean_ctx::core::task_briefing::format_briefing_with(
+            output.push(lean_ctx_ext::core::task_briefing::format_briefing_with(
                 &briefing,
                 include_output_hint,
             ));
@@ -166,10 +167,14 @@ pub fn handle(
     } else {
         // No task context: show project structure overview
         let last_scan = gp.last_scan();
-        let scan_age = chrono::NaiveDateTime::parse_from_str(&last_scan, "%Y-%m-%d %H:%M:%S")
+        let scan_age = lean_ctx_time::parse_civil_datetime(&last_scan, "%Y-%m-%d %H:%M:%S")
             .ok()
             .map(|t| {
-                let elapsed = chrono::Local::now().naive_local().signed_duration_since(t);
+                let elapsed = lean_ctx_time::Duration::from_jiff(
+                    lean_ctx_time::LocalDateTime::now()
+                        .naive_local()
+                        .duration_since(t),
+                );
                 if elapsed.num_hours() < 1 {
                     format!("{}m ago", elapsed.num_minutes())
                 } else if elapsed.num_hours() < 24 {
@@ -303,8 +308,8 @@ fn compact_fact_phrase(f: &lean_ctx::core::knowledge::KnowledgeFact) -> String {
     const MAX: usize = 100;
     let delivered = f.as_delivered(f.value.trim().to_string());
     // Foreign content (X5) stays one whole wrapper; only its body is cut.
-    if lean_ctx_hive::untrusted::is_wrapped(&delivered) {
-        return lean_ctx_hive::untrusted::shorten(
+    if lean_ctx_cloud::untrusted::is_wrapped(&delivered) {
+        return lean_ctx_cloud::untrusted::shorten(
             &lean_ctx::core::sanitize::neutralize_metadata(&delivered),
             MAX,
         );
@@ -505,7 +510,7 @@ fn wakeup_context_lines(project_root: &str, task: Option<&str>) -> Vec<String> {
     }
 
     if let Some(t) = task {
-        for r in lean_ctx::core::prospective_memory::reminders_for_task(project_root, t) {
+        for r in lean_ctx_ext::core::prospective_memory::reminders_for_task(project_root, t) {
             parts.push(r);
         }
     }
@@ -680,8 +685,8 @@ fn knowledge_doc_for_file(
     }
     let delivered = fact.as_delivered(val.to_string());
     // Foreign content (X5) stays one whole wrapper; only its body is cut.
-    if lean_ctx_hive::untrusted::is_wrapped(&delivered) {
-        return Some(lean_ctx_hive::untrusted::shorten(&delivered, 80));
+    if lean_ctx_cloud::untrusted::is_wrapped(&delivered) {
+        return Some(lean_ctx_cloud::untrusted::shorten(&delivered, 80));
     }
     Some(truncate_doc(val))
 }
@@ -758,8 +763,8 @@ fn partial_overview(project_root: &str) -> String {
             for f in facts.iter().take(5) {
                 // Foreign content (X5) stays one whole wrapper; only its body is cut.
                 let delivered = f.as_delivered(f.value.clone());
-                let val: String = if lean_ctx_hive::untrusted::is_wrapped(&delivered) {
-                    lean_ctx_hive::untrusted::shorten(&delivered, 80)
+                let val: String = if lean_ctx_cloud::untrusted::is_wrapped(&delivered) {
+                    lean_ctx_cloud::untrusted::shorten(&delivered, 80)
                 } else {
                     f.value.chars().take(80).collect()
                 };
@@ -867,7 +872,7 @@ mod tests {
     fn the_overview_cuts_pulled_facts_without_breaking_the_fence() {
         use lean_ctx::core::context_admission::stored::lineage_support::project;
         use lean_ctx::core::policy::runtime::TestPolicyOverride;
-        use lean_ctx_hive::untrusted::{every_occurrence_wrapped, is_wrapped};
+        use lean_ctx_cloud::untrusted::{every_occurrence_wrapped, is_wrapped};
         let _data = lean_ctx::core::data_dir::isolated_data_dir();
         let _community = TestPolicyOverride::set(None);
         let (_directory, root) = project();
@@ -876,14 +881,14 @@ mod tests {
             "retry.rs sets the budget. {injection}. {}",
             "padding ".repeat(40)
         );
-        let document: lean_ctx_protocol::hive::knowledge::ResearchContextDocumentV1 =
+        let document: lean_ctx_protocol::cloud::knowledge::ResearchContextDocumentV1 =
             serde_json::from_value(serde_json::json!({
-                "format": lean_ctx_protocol::hive::knowledge::RESEARCH_CONTEXT_FORMAT,
-                "facts": [{"id": "hive.retry-budget", "kind": "decision", "statement": statement, "appliesTo": []}],
+                "format": lean_ctx_protocol::cloud::knowledge::RESEARCH_CONTEXT_FORMAT,
+                "facts": [{"id": "cloud.retry-budget", "kind": "decision", "statement": statement, "appliesTo": []}],
                 "relations": [], "open_gaps": []
             }))
             .unwrap();
-        lean_ctx_hive::knowledge::learn::sync_into_knowledge(
+        lean_ctx_cloud::knowledge::learn::sync_into_knowledge(
             &root, "acme", "billing", 4, &document,
         )
         .unwrap();
@@ -891,7 +896,7 @@ mod tests {
         let fact = knowledge
             .facts
             .iter()
-            .find(|f| f.hive_origin().is_some())
+            .find(|f| f.cloud_origin().is_some())
             .unwrap();
         let phrase = compact_fact_phrase(fact);
         assert!(is_wrapped(&phrase), "{phrase}");

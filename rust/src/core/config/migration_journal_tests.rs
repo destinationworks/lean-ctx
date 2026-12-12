@@ -27,15 +27,48 @@ fn write_config(raw: &str) -> std::path::PathBuf {
     path
 }
 
+/// Windows CI refused the config replace now and then (write-refused): a
+/// scanner held the freshly written temp config longer than the one-second
+/// retry in `windows_move`. The product answer is the documented one — the
+/// interrupted journal resumes on the next command — so the helper takes that
+/// next command once.
 fn load_and_migrate(raw: &str) -> Config {
     let mut cfg: Config = toml::from_str(raw).expect("config parses");
     cfg.migrate_v4_config_on_disk();
+    if cfg!(windows) && refused_by_a_transient_write_error() {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        cfg = toml::from_str(raw).expect("config parses");
+        cfg.migrate_v4_config_on_disk();
+    }
     cfg
+}
+
+fn refused_by_a_transient_write_error() -> bool {
+    let Some(path) = Config::path() else {
+        return false;
+    };
+    // A config made read-only on purpose stays refused; retrying costs time.
+    let read_only = std::fs::metadata(&path).is_ok_and(|meta| meta.permissions().readonly());
+    !read_only
+        && super::config_migration_pause_status(&path)
+            .is_some_and(|pause| pause.label == "write-refused")
 }
 
 fn pause_marker() -> std::path::PathBuf {
     let path = Config::path().expect("isolated config path");
     super::loader::config_migration_pause_marker(&path).expect("isolated state dir")
+}
+
+/// Asserts that the last migration was persisted; a refusal names its pause
+/// state instead of failing on a bare `!marker.exists()` (#2184).
+fn assert_migration_persisted(path: &std::path::Path) {
+    if let Some(pause) = super::config_migration_pause_status(path) {
+        panic!(
+            "the migration was refused ({}): {}",
+            pause.label,
+            pause.message()
+        );
+    }
 }
 
 /// The exact 3.11.0 → 3.12 sequence from the issue: 3.11.0 migrated a legacy
@@ -61,6 +94,7 @@ fn journal_left_by_3_11_0_no_longer_blocks_the_next_migration() {
         "the legacy 3.11 lock file is left alone (deleting it could split the lock)"
     );
     assert!(cfg.telemetry.enabled, "3.11.0 recorded an explicit opt-in");
+    assert_migration_persisted(&path);
     assert!(!pause_marker().exists(), "nothing was refused");
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), PRE_V4);
 
@@ -79,13 +113,21 @@ fn journal_left_by_3_11_0_no_longer_blocks_the_next_migration() {
 /// says `enabled = false`, and stays pending for a later successful run.
 #[test]
 fn refused_persist_keeps_the_saved_opt_out_and_reports_once() {
-    let _isolated = crate::core::data_dir::isolated_data_dir();
     let raw = "terse_agent = \"full\"\n\n[telemetry]\nenabled = false\n";
-    let path = write_config(raw);
+    // The config and the unverifiable journal exist before the env points at
+    // the directory: a config load from a test outside the env lock must not
+    // see it empty, take it for a fresh install and mark the legacy reset done
+    // (Windows CI, main 4a19f6a391).
+    let isolated = crate::core::data_dir::isolated_data_dir_with(|dir| {
+        let (backup, receipt) = journal_paths(&dir.join("config.toml"));
+        std::fs::write(dir.join("config.toml"), raw).expect("config");
+        // Receipt from another file: the backup does not match it.
+        std::fs::write(&backup, "tampered = true\n").unwrap();
+        std::fs::write(&receipt, RECEIPT_3_11_0).unwrap();
+    });
+    let path = Config::path().expect("isolated config path");
+    assert_eq!(path, isolated.path().join("config.toml"));
     let (backup, receipt) = journal_paths(&path);
-    // Receipt from another file: the backup does not match it.
-    std::fs::write(&backup, "tampered = true\n").unwrap();
-    std::fs::write(&receipt, RECEIPT_3_11_0).unwrap();
     assert!(crate::core::telemetry_consent::legacy_opt_out_reset_pending());
 
     let cfg = load_and_migrate(raw);
@@ -112,6 +154,7 @@ fn refused_persist_keeps_the_saved_opt_out_and_reports_once() {
     std::fs::remove_file(&backup).unwrap();
     std::fs::remove_file(&receipt).unwrap();
     let cfg = load_and_migrate(raw);
+    assert_migration_persisted(&path);
     assert!(cfg.telemetry.enabled, "the persisted reset applies");
     assert!(!crate::core::telemetry_consent::legacy_opt_out_reset_pending());
     assert!(!pause_marker().exists());
@@ -235,6 +278,7 @@ fn pause_marker_is_keyed_by_config_path() {
 
     // The real config migrates; only its marker goes.
     load_and_migrate("terse_agent = \"full\"\n");
+    assert_migration_persisted(&path);
     assert!(!marker.exists());
     assert!(other_marker.exists());
     assert!(super::config_migration_pause_status(&path).is_none());
@@ -270,4 +314,37 @@ fn pause_message_names_the_original_pre_v4_archive() {
         message.contains("original pre-migration config"),
         "{message}"
     );
+}
+
+/// #2309: a `config.toml` that is a symlink to a file outside `$HOME` made
+/// every command overflow its stack. Migrating it asks the config for
+/// `allow_symlink_roots`, and that load started the same migration again.
+#[cfg(unix)]
+#[test]
+fn symlinked_config_outside_home_loads_without_recursion() {
+    let _isolated = crate::core::data_dir::isolated_data_dir();
+    let outside = tempfile::tempdir().expect("tempdir outside the isolated home");
+    let real = outside.path().join("real.toml");
+    std::fs::write(
+        &real,
+        "compression_level = \"lite\"\ngraph_index_max_files = 5000\n",
+    )
+    .expect("real config");
+    let path = Config::path().expect("isolated config path");
+    std::fs::create_dir_all(path.parent().expect("config dir")).expect("config dir");
+    std::os::unix::fs::symlink(&real, &path).expect("symlinked config");
+
+    let cache = std::sync::Mutex::new(None);
+    let cfg = Config::load_arc_with(None, &cache);
+    assert_eq!(cfg.graph_index_max_files, 5000);
+    assert!(cfg.load_failure.is_none());
+    assert!(
+        std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()),
+        "the config stays a symlink"
+    );
+    // The outer load caches its value; a second load is served from it.
+    assert!(std::sync::Arc::ptr_eq(
+        &cfg,
+        &Config::load_arc_with(None, &cache)
+    ));
 }

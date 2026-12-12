@@ -136,6 +136,21 @@ impl LeanCtxServer {
         }
     }
 
+    /// The session's rights profile (process-v1 §9): a denied tool, or any
+    /// tool while the rights file is unusable, is refused with its rule.
+    /// An alias is judged under the name of the handler it runs too.
+    pub(crate) fn guard_session_rights(&self, name: &str) -> Option<CallToolResult> {
+        let canonical = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.get_arc(name))
+            .map_or(name, |tool| tool.rights_name());
+        lean_ctx::core::session_rights::current()
+            .check_tool_as(name, canonical)
+            .err()
+            .map(|reason| CallToolResult::error(vec![ContentBlock::text(reason)]))
+    }
+
     /// Resolve project root from MCP client roots (once per session).
     /// Called on the first tool call. If the client supports `roots/list`,
     /// we query it and pick the best root with project markers.
@@ -381,7 +396,15 @@ impl LeanCtxServer {
         // (#1783).
         let mut session = current.write().await;
         let old_root = session.project_root.clone();
-        tracing::info!("session: switching project root from {old_root:?} to {new_root}");
+        // Paths stay out of the log; the local audit trail names an adopted root.
+        tracing::info!(
+            "session: switching project root (from {})",
+            if old_root.is_some() {
+                "a project"
+            } else {
+                "no project"
+            }
+        );
         if let Some(old_root) = old_root.as_deref() {
             self.session.remember_own(old_root, &session.id);
         }
@@ -449,6 +472,32 @@ fn publish_saves(
 }
 
 #[cfg(test)]
+mod session_rights_tests {
+    use crate::tools::registered::ctx_execute::session_rights_fixture::developer;
+
+    /// F4: `denied_tools: ["ctx_shell"]` also closes the `shell` alias, which
+    /// runs the same handler.
+    #[test]
+    fn session_rights_denied_ctx_shell_also_denies_the_shell_alias() {
+        let fx = developer(&["ctx_shell"]);
+        let server = crate::tools::create_server();
+        lean_ctx::core::session_rights::sync_scope(fx.state(), || {
+            for name in ["shell", "ctx_shell"] {
+                let refused = server
+                    .guard_session_rights(name)
+                    .unwrap_or_else(|| panic!("{name} must be refused"));
+                assert_eq!(refused.is_error, Some(true), "{name}");
+            }
+            assert!(server.guard_session_rights("ctx_read").is_none());
+        });
+        assert!(
+            server.guard_session_rights("shell").is_none(),
+            "no profile outside the scope"
+        );
+    }
+}
+
+#[cfg(test)]
 mod workflow_gate_tests {
     use lean_ctx::core::context_admission::stored::lineage_support::{governed, project, scoped};
     use lean_ctx::core::policy::runtime::TestPolicyOverride;
@@ -484,7 +533,8 @@ mod workflow_gate_tests {
             .expect("load")
             .expect("a withheld workflow is still a workflow");
         assert!(is_withheld_sentinel(&closed));
-        closed.updated_at = chrono::Utc::now() - chrono::Duration::minutes(45);
+        closed.updated_at =
+            lean_ctx_time::UtcDateTime::now() - lean_ctx_time::Duration::minutes(45);
         *server.workflow.write().await = Some(closed);
 
         for tool in ["ctx_read", "ctx_session", "ctx_ledger"] {
@@ -517,7 +567,7 @@ mod workflow_gate_tests {
         assert!(server.guard_workflow("ctx_read").await.is_none());
         assert!(server.guard_workflow("ctx_session").await.is_none());
         assert!(server.guard_workflow("ctx_shell").await.is_some());
-        real.updated_at = chrono::Utc::now() - chrono::Duration::minutes(31);
+        real.updated_at = lean_ctx_time::UtcDateTime::now() - lean_ctx_time::Duration::minutes(31);
         *server.workflow.write().await = Some(real);
         assert!(server.guard_workflow("ctx_shell").await.is_none());
         assert!(

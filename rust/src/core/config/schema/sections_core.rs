@@ -368,7 +368,7 @@ pub(super) fn build(sections: &mut BTreeMap<String, SectionSchema>) {
         "journal_enabled".into(),
         key(
             "bool",
-            serde_json::json!(true),
+            serde_json::json!(cfg.journal_enabled),
             "Write human-readable activity journal to ~/.lean-ctx/journal.md",
         ),
     );
@@ -376,8 +376,95 @@ pub(super) fn build(sections: &mut BTreeMap<String, SectionSchema>) {
         "auto_capture".into(),
         key(
             "bool",
-            serde_json::json!(true),
+            serde_json::json!(cfg.auto_capture),
             "Automatic knowledge capture from tool findings",
+        ),
+    );
+    root.insert(
+        "turn_fresh_limit".into(),
+        key_with_env(
+            "usize",
+            serde_json::json!(cfg.turn_fresh_limit),
+            "Maximum fresh tokens in one tool response (turn budget); larger output is compressed further. 0 = unlimited",
+            "LEAN_CTX_TURN_FRESH_LIMIT",
+        ),
+    );
+    root.insert(
+        "turn_fresh_limit_verbatim".into(),
+        key_with_env(
+            "usize",
+            serde_json::json!(cfg.turn_fresh_limit_verbatim),
+            "Turn budget for a response the caller asked to be verbatim (ctx_read raw=true or mode=\"raw\"). 0 = unlimited",
+            "LEAN_CTX_TURN_FRESH_LIMIT_VERBATIM",
+        ),
+    );
+    // #2283: keys the loader and `config init --full` know, described here so
+    // `config set` accepts them and the reference lists them.
+    root.insert(
+        "annotation_threshold_pct".into(),
+        key(
+            "u8",
+            serde_json::json!(cfg.annotation_threshold_pct),
+            "Minimum savings in percent for a savings annotation in a tool response; below it the annotation is left out because it would cost more than it says",
+        ),
+    );
+    root.insert(
+        "compression_annotation".into(),
+        key_enum_with_env(
+            &["quantized", "full", "none"],
+            "quantized",
+            "Style of the savings annotation: quantized (default) rounds to 10 % steps, full shows the exact percentage, none leaves annotations out",
+            "LEAN_CTX_COMPRESSION_ANNOTATION",
+        ),
+    );
+    root.insert(
+        "progressive_signatures_max".into(),
+        key(
+            "u32",
+            serde_json::json!(cfg.progressive_signatures_max),
+            "Progressive reads: a file longer than progressive_threshold_lines and up to this many lines is shown as signatures; a longer file is shown as a map",
+        ),
+    );
+    root.insert(
+        "proxy_allowed_hosts".into(),
+        key(
+            "string[]",
+            serde_json::json!(cfg.proxy_allowed_hosts),
+            "Host names or IPs (without port) the proxy accepts in the Host header when it listens on a non-loopback address; guards against DNS rebinding. Loopback names are always allowed. Empty with a non-loopback bind: only loopback Host headers pass",
+        ),
+    );
+    root.insert(
+        "shell_allow_inline_scripts".into(),
+        key_with_env(
+            "bool",
+            serde_json::json!(cfg.shell_allow_inline_scripts),
+            "Allow inline code such as python3 -c or node -e in ctx_shell. Off by default because inline code leaves no file to audit",
+            "LEAN_CTX_SHELL_ALLOW_INLINE_SCRIPTS",
+        ),
+    );
+    root.insert(
+        "shell_heavy_prefixes".into(),
+        key(
+            "string[]",
+            serde_json::json!(cfg.shell_heavy_prefixes),
+            "Extra command prefixes that get the long timeout for heavy commands, added to the built-in list. Example: [\"python3 \", \"./scripts/\"]",
+        ),
+    );
+    root.insert(
+        "progressive_disclosure".into(),
+        key_with_env(
+            "bool",
+            serde_json::json!(cfg.progressive_disclosure),
+            "First reads of large files return a compact overview (signatures or map) instead of the full content; explicit mode= or lines= always bypass it",
+            "LEAN_CTX_PROGRESSIVE_DISCLOSURE",
+        ),
+    );
+    root.insert(
+        "progressive_threshold_lines".into(),
+        key(
+            "u32",
+            serde_json::json!(cfg.progressive_threshold_lines),
+            "With progressive_disclosure, files with fewer lines than this are always delivered in full",
         ),
     );
     root.insert(
@@ -414,7 +501,7 @@ pub(super) fn build(sections: &mut BTreeMap<String, SectionSchema>) {
         key_with_env(
             "usize",
             serde_json::json!(cfg.cache_max_tokens),
-            "Token budget for the in-memory ctx_read cache (0 = built-in default 500k). When exceeded, least-valuable entries are evicted immediately via RRF (recency x frequency x size) so reads never block; eviction is not deferred to the staleness TTL",
+            "Token budget for the in-memory ctx_read cache (0 = built-in default 2M). When exceeded, least-valuable entries are evicted immediately via RRF (recency x frequency x size) so reads never block; eviction is not deferred to the staleness TTL",
             "LEAN_CTX_CACHE_MAX_TOKENS",
         ),
     );
@@ -547,7 +634,7 @@ pub(super) fn build(sections: &mut BTreeMap<String, SectionSchema>) {
             key(
                 "u64",
                 serde_json::json!(cfg.graph_index_max_files),
-                "Maximum files in graph index. 0 = unlimited (default). Set >0 to cap for constrained systems",
+                "Maximum files in graph index (default 15000). 0 = unlimited. Lower it to cap constrained systems",
             ),
         );
     root.insert(
@@ -580,8 +667,8 @@ pub(super) fn build(sections: &mut BTreeMap<String, SectionSchema>) {
         "memory_cleanup".into(),
         key_enum_with_env(
             &["aggressive", "shared"],
-            "aggressive",
-            "Controls how aggressively memory is freed when idle",
+            "shared",
+            "Controls how aggressively memory is freed when idle. shared (default): cache kept for 1 hour. aggressive: cleared after 5 minutes idle, for low-memory devices",
             "LEAN_CTX_MEMORY_CLEANUP",
         ),
     );
@@ -726,9 +813,9 @@ pub(super) fn build(sections: &mut BTreeMap<String, SectionSchema>) {
     root.insert(
         "response_verbosity".into(),
         key_enum_with_env(
-            &["normal", "compact", "minimal"],
-            "normal",
-            "Controls how verbose tool responses are",
+            &["full", "headers_only"],
+            "full",
+            "Controls how verbose tool responses are. full (default): the whole tool output. headers_only: one header line per tool call instead of the output. Legacy values from older docs still load: normal and compact read as full, minimal as headers_only",
             "LEAN_CTX_RESPONSE_VERBOSITY",
         ),
     );
@@ -791,8 +878,8 @@ pub(super) fn build(sections: &mut BTreeMap<String, SectionSchema>) {
         "shell_allowlist".into(),
         key_with_env(
             "array",
-            serde_json::json!([]),
-            "Optional shell command allowlist. When non-empty, only listed binaries are permitted",
+            serde_json::Value::Null,
+            "Shell command allowlist: only listed binaries are permitted. Unset = the built-in list of common dev tools. Setting it replaces the whole built-in list; use shell_allowlist_extra to add commands. An empty list disables the allowlist",
             "LEAN_CTX_SHELL_ALLOWLIST",
         ),
     );
@@ -1248,7 +1335,7 @@ pub(super) fn build(sections: &mut BTreeMap<String, SectionSchema>) {
     sections.insert(
         "cross_agent".into(),
         SectionSchema {
-            description: "Cross-agent memory sharing and semantic retrieval (Hive adaptation)"
+            description: "Cross-agent memory sharing and semantic retrieval (LeanCTX adaptation)"
                 .into(),
             keys: cross_agent,
         },

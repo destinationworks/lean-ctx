@@ -42,6 +42,12 @@ pub struct ProxyConfig {
     /// `config.toml` and never the shell's `LEAN_CTX_ALLOW_CUSTOM_UPSTREAM`, can
     /// honor a custom upstream too (#590).
     pub allow_custom_upstream: Option<bool>,
+    /// mz14: allow a `[[proxy.providers]]` entry that points at a vendor's own
+    /// China-hosted API (a `[[direct]]` host of the bundled model catalog:
+    /// DeepSeek, Z.ai, MiniMax). Default `false`: such a request is refused
+    /// with 403 `cn_direct_opt_in_required`. An org policy with
+    /// `vendor_direct_cn = false` voids this opt-in. Config only, no env var.
+    pub allow_vendor_direct_cn: Option<bool>,
     /// Absolute project root the proxy acts for; operator-set only, verified at
     /// use. Env `LEAN_CTX_PROXY_PROJECT_ROOT`. See `proxy::request_project`.
     pub project_root: Option<String>,
@@ -72,8 +78,10 @@ pub struct ProxyConfig {
     /// keeps today's behaviour: the proxy compresses non-protected `tool_result`
     /// content on every request. `false` turns it off so the proxy can run
     /// **meter-only** — real billed/cache token metering with zero request
-    /// rewriting (combine with `history_mode = "off"` and no `role_aggressiveness`
-    /// for a fully byte-unchanged body). Env `LEAN_CTX_PROXY_LIVE_COMPRESS`.
+    /// rewriting (combine with `history_mode = "off"`, `long_session_elide =
+    /// false` — env `LEAN_CTX_PROXY_LONG_SESSION_ELIDE=off`, the default — and
+    /// no `role_aggressiveness` for a fully byte-unchanged body).
+    /// Env `LEAN_CTX_PROXY_LIVE_COMPRESS`.
     /// See [`ProxyConfig::live_compresses`].
     pub live_compress: Option<bool>,
     /// Per-tool exclusion list for live tool-result compression (#481). Tool
@@ -250,6 +258,88 @@ pub struct ProxyConfig {
     /// for the avoided-cost evidence chain. See [`BaselineConfig`].
     pub baseline: BaselineConfig,
     pub pipeline: PipelineConfig,
+    /// Prompt-cache share guard (`[proxy.cache_share]`): rolling cache-read
+    /// share per provider+model, its alarm threshold and the provider
+    /// allowlist for open models. See [`CacheShareConfig`].
+    pub cache_share: CacheShareConfig,
+}
+
+/// `[proxy.cache_share]` — guards the provider prompt-cache discount.
+///
+/// Without prompt caching a long agent session bills every prompt token at
+/// the full input rate; with it most prompt tokens bill at the cache-read
+/// rate. The proxy keeps a rolling window per provider+model and raises an
+/// alarm when the cache-read share of the prompt tokens drops below
+/// `alarm_threshold`.
+///
+/// Open-weight models (Llama, Qwen, DeepSeek, …) are served by many hosts,
+/// and not all of them give a reliable cache discount. A provider not in
+/// `open_model_providers` is flagged (`open_model_policy = "flag"`, the
+/// default) or refused before the request leaves (`"refuse"`). Local
+/// endpoints are exempt: nothing is bought there.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CacheShareConfig {
+    /// Minimum cache-read share (0–1) of the prompt tokens; default 0.90.
+    pub alarm_threshold: Option<f64>,
+    /// Rolling window in seconds; default 3600, capped at 7 days.
+    pub window_secs: Option<u64>,
+    /// Prompt tokens a window needs before the alarm may fire, so the cold
+    /// first turn of a session (all cache writes) does not alarm; default 200 000.
+    pub min_prompt_tokens: Option<u64>,
+    /// Provider ids (registry id or built-in label, case-insensitive) with a
+    /// reliable cache discount, allowed to serve open models.
+    pub open_model_providers: Vec<String>,
+    /// Extra model-name fragments (case-insensitive) counted as open models,
+    /// added to the built-in list.
+    pub open_model_patterns: Vec<String>,
+    /// `"flag"` (default) or `"refuse"` for an open model on a provider
+    /// outside `open_model_providers`.
+    pub open_model_policy: Option<String>,
+}
+
+/// Default cache-read share below which the cache-share alarm fires.
+const DEFAULT_CACHE_SHARE_THRESHOLD: f64 = 0.90;
+/// Default rolling window of the cache-share guard (one hour).
+const DEFAULT_CACHE_SHARE_WINDOW_SECS: u64 = 3_600;
+/// Longest rolling window the cache-share guard keeps (seven days).
+const MAX_CACHE_SHARE_WINDOW_SECS: u64 = 7 * 24 * 3_600;
+/// Default prompt tokens a window needs before the alarm may fire.
+const DEFAULT_CACHE_SHARE_MIN_PROMPT_TOKENS: u64 = 200_000;
+
+impl CacheShareConfig {
+    /// Configured threshold clamped to 0–1, or the 0.90 default.
+    #[must_use]
+    pub fn effective_threshold(&self) -> f64 {
+        match self.alarm_threshold {
+            Some(t) if t.is_finite() => t.clamp(0.0, 1.0),
+            _ => DEFAULT_CACHE_SHARE_THRESHOLD,
+        }
+    }
+
+    /// Configured window clamped to 60 s – 7 days, or one hour.
+    #[must_use]
+    pub fn effective_window_secs(&self) -> u64 {
+        self.window_secs
+            .unwrap_or(DEFAULT_CACHE_SHARE_WINDOW_SECS)
+            .clamp(60, MAX_CACHE_SHARE_WINDOW_SECS)
+    }
+
+    /// Configured minimum prompt tokens, or the default.
+    #[must_use]
+    pub fn effective_min_prompt_tokens(&self) -> u64 {
+        self.min_prompt_tokens
+            .unwrap_or(DEFAULT_CACHE_SHARE_MIN_PROMPT_TOKENS)
+    }
+
+    /// True when an unlisted provider must refuse an open model; any value
+    /// other than `"refuse"` flags only.
+    #[must_use]
+    pub fn refuses_unlisted_open_models(&self) -> bool {
+        self.open_model_policy
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("refuse"))
+    }
 }
 
 /// `[proxy.baseline]` — the contract-frozen counterfactual parameters that make
@@ -459,10 +549,35 @@ pub struct ResolvedProvider {
     /// Billed as local inference (shadow rate). Explicit `local` flag when the
     /// entry declares one, otherwise loopback-URL derivation.
     pub local: bool,
+    /// Where the upstream credential comes from. Never read from TOML:
+    /// every `[[proxy.providers]]` entry is [`CredentialSource::Configured`].
+    pub credential: CredentialSource,
 }
 
-/// Built-in provider route names a registry entry must not shadow.
-const BUILTIN_PROVIDER_IDS: &[&str] = &["anthropic", "openai", "chatgpt", "gemini"];
+/// The credential a provider sends upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialSource {
+    /// The caller's own headers, or the key in `api_key_env`.
+    Configured,
+    /// The Cloud instance's short-lived access token (`cloud_i_…`), only for
+    /// the built-in `leanctx` provider and only to the Cloud models origin
+    /// (`core::cloud_models`, mz6).
+    CloudInstance,
+}
+
+/// Registry id of the built-in subscription-model provider (mz6). Defined
+/// here, below `core::cloud_models`, which re-exports it as `PROVIDER_ID`.
+pub const LEANCTX_PROVIDER_ID: &str = "leanctx";
+
+/// Built-in provider route names a registry entry must not shadow
+/// (`leanctx`: the Cloud subscription models, `core::cloud_models`).
+const BUILTIN_PROVIDER_IDS: &[&str] = &[
+    "anthropic",
+    "openai",
+    "chatgpt",
+    "gemini",
+    LEANCTX_PROVIDER_ID,
+];
 
 /// True when `id` is usable as a registry id: non-empty, lowercase alnum plus
 /// `-`/`_` (it becomes a URL path segment), and not a built-in provider name.
@@ -1071,6 +1186,13 @@ impl ProxyConfig {
             || self.allow_custom_upstream.unwrap_or(false)
     }
 
+    /// `[proxy] allow_vendor_direct_cn` (default `false`). The org policy can
+    /// still void it (`routing.vendor_direct_cn = false`).
+    #[must_use]
+    pub fn allows_vendor_direct_cn(&self) -> bool {
+        self.allow_vendor_direct_cn.unwrap_or(false)
+    }
+
     /// True when any `*_upstream` configured in `config.toml` (env-independent) is a
     /// custom HTTPS host outside the built-in allowlist — i.e. one that resolves
     /// only with the [`Self::allows_custom_upstream`] opt-in. Plaintext-HTTP custom
@@ -1296,6 +1418,7 @@ impl ProxyConfig {
                             configured_region.map(str::to_string)
                         },
                         local,
+                        credential: CredentialSource::Configured,
                     });
                 }
                 Err(e) => {

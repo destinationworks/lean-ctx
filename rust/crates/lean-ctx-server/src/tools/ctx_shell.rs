@@ -118,7 +118,7 @@ pub(crate) fn validate_command_in_cwd(
 
     // #931: strip heredoc bodies before the redirect scanner — a `>` inside a
     // heredoc body is opaque data, not a file-write redirect.
-    let cmd_no_heredoc = lean_ctx::core::shell_allowlist::strip_all_heredoc_bodies(command);
+    let cmd_no_heredoc = lean_ctx_shell_policy::strip_all_heredoc_bodies(command);
     // #1850: a relative target lands where its own command runs, and a `cd`
     // earlier in the line moves that. Judging every target against the call's
     // `cwd` blocked `cd /tmp && echo x > out.txt` and let `cd <project> && echo
@@ -233,7 +233,7 @@ fn segments_in_cwd(command: &str, cwd: Option<&str>) -> Vec<(String, Option<Stri
     let base = cwd
         .filter(|c| !c.trim().is_empty())
         .map(std::path::Path::new);
-    lean_ctx::core::command_cwd::segments_with_cwd(command, base)
+    lean_ctx_ext::core::command_cwd::segments_with_cwd(command, base)
         .into_iter()
         .map(|s| {
             let here = s.cwd.map(|p| p.to_string_lossy().into_owned());
@@ -269,10 +269,7 @@ fn is_scratch_path(path: &str) -> bool {
     }
     // Windows: %TEMP% / std::env::temp_dir()
     let tmp = std::env::temp_dir();
-    if std::path::Path::new(path).starts_with(&tmp) {
-        return true;
-    }
-    false
+    std::path::Path::new(path).starts_with(&tmp)
 }
 
 /// (`curl -o`, `wget` default mode, `dd of=`) — the redirect-free equivalent of
@@ -309,8 +306,8 @@ fn disallowed_download(
     let base = cwd
         .filter(|c| !c.trim().is_empty())
         .map(std::path::Path::new);
-    let segments = lean_ctx::core::command_cwd::segments_with_cwd(command, base);
-    let known_vars = lean_ctx::core::command_vars::literal_assignments_before_each_segment(
+    let segments = lean_ctx_ext::core::command_cwd::segments_with_cwd(command, base);
+    let known_vars = lean_ctx_ext::core::command_vars::literal_assignments_before_each_segment(
         command,
         segments.len(),
     );
@@ -319,7 +316,7 @@ fn disallowed_download(
         let here = seg_cwd.cwd;
         let vars = &known_vars[index];
         let resolve = |path: &str| -> String {
-            let expanded = lean_ctx::core::command_vars::expand_leading_variable(path, vars);
+            let expanded = lean_ctx_ext::core::command_vars::expand_leading_variable(path, vars);
             let path = expanded.as_deref().unwrap_or(path);
             let p = std::path::Path::new(path);
             // `starts_with('/')`: shell text, so a Unix-absolute target is
@@ -330,7 +327,7 @@ fn disallowed_download(
             // Without a known directory the target stays unresolved, which the
             // scratch check then rejects — the guard errs closed.
             match here.as_deref() {
-                Some(dir) => lean_ctx::core::command_cwd::join_in(dir, path)
+                Some(dir) => lean_ctx_ext::core::command_cwd::join_in(dir, path)
                     .to_string_lossy()
                     .into_owned(),
                 None => path.to_string(),
@@ -351,53 +348,26 @@ fn disallowed_download(
                         None,
                     ))
         };
-        let tokens = lean_ctx::core::shell_allowlist::shell_tokenize(seg.trim());
+        let tokens = lean_ctx_shell_policy::shell_tokenize(seg.trim());
         let Some(first) = tokens.first() else {
             continue;
         };
         let base = first.rsplit('/').next().unwrap_or(first);
         match base {
-            "curl" => {
-                let tokens_slice = &tokens[1..];
-                for (i, tok) in tokens_slice.iter().enumerate() {
-                    let target: Option<&str> = if tok == "--output" {
-                        tokens_slice.get(i + 1).map(String::as_str)
-                    } else if let Some(val) = tok.strip_prefix("--output=") {
-                        Some(val)
-                    } else if tok == "--output-dir" {
-                        tokens_slice.get(i + 1).map(String::as_str)
-                    } else if let Some(val) = tok.strip_prefix("--output-dir=") {
-                        Some(val)
-                    } else if tok.starts_with('-')
-                        && !tok.starts_with("--")
-                        && tok[1..].contains('o')
-                    {
-                        // -o <file>: next token is the path
-                        tokens_slice.get(i + 1).map(String::as_str)
-                    } else if tok == "--remote-name"
-                        || tok == "--remote-name-all"
-                        || (tok.starts_with('-')
-                            && !tok.starts_with("--")
-                            && tok[1..].contains('O'))
-                    {
-                        Some(".")
-                    } else {
-                        None
-                    };
-                    if let Some(path) = target {
-                        if allowed(path) {
-                            continue;
-                        }
-                        return Some(format!("curl {tok} {path}"));
-                    }
-                }
-            }
-            "wget" => {
-                if let Some(target) = wget_targets(&tokens[1..])
+            // The same list of written files as the shell gate (#2212): every
+            // curl output option (`-o`, `-O`, `-D`, `-c`, `--trace`, `--hsts`,
+            // `-w '%output{…}'`, …) and every wget file (document, logs,
+            // `--save-cookies`, `-e logfile=…`, …). A config file the call
+            // reads (`curl -K`, `wget --config`) may name any file: refused
+            // wherever the call runs.
+            "curl" | "wget" => {
+                if let Some(target) = lean_ctx_shell_policy::download_targets(base, &tokens[1..])
                     .into_iter()
-                    .find(|target| !allowed(target))
+                    .find(|target| {
+                        target == lean_ctx_shell_policy::UNKNOWN_DOWNLOAD_TARGET || !allowed(target)
+                    })
                 {
-                    return Some(format!("wget writes {target}"));
+                    return Some(format!("{base} writes {target}"));
                 }
             }
             "dd" => {
@@ -414,69 +384,6 @@ fn disallowed_download(
         }
     }
     None
-}
-
-/// Every file a wget call writes: the document (`-O`/`--output-document`,
-/// else the URL's name in `-P`/`--directory-prefix` or the current directory)
-/// and a log (`-o`/`-a`). `-O -` and `--spider` write no document.
-fn wget_targets(args: &[String]) -> Vec<String> {
-    let mut document: Option<String> = None;
-    let mut prefix: Option<String> = None;
-    let mut logs = Vec::new();
-    let mut spider = false;
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        let next = || args.get(i + 1).cloned();
-        let mut takes_next = false;
-        if tok == "--spider" {
-            spider = true;
-        } else if let Some((flag, value)) = tok.split_once('=').filter(|_| tok.starts_with("--")) {
-            match flag {
-                "--output-document" => document = Some(value.to_string()),
-                "--directory-prefix" => prefix = Some(value.to_string()),
-                "--output-file" | "--append-output" => logs.push(value.to_string()),
-                _ => {}
-            }
-        } else if matches!(
-            tok,
-            "--output-document" | "--directory-prefix" | "--output-file" | "--append-output"
-        ) {
-            takes_next = true;
-            let value = next();
-            match tok {
-                "--output-document" => document = value,
-                "--directory-prefix" => prefix = value,
-                _ => logs.extend(value),
-            }
-        } else if let Some(cluster) = tok.strip_prefix('-').filter(|c| !c.starts_with('-')) {
-            // A short-option cluster: the first value-taking letter takes the
-            // rest of the token, or the next token when nothing follows it.
-            if let Some(pos) = cluster.find(['O', 'P', 'o', 'a']) {
-                let rest = &cluster[pos + 1..];
-                let value = if rest.is_empty() {
-                    takes_next = true;
-                    next()
-                } else {
-                    Some(rest.to_string())
-                };
-                match &cluster[pos..=pos] {
-                    "O" => document = value,
-                    "P" => prefix = value,
-                    _ => logs.extend(value),
-                }
-            }
-        }
-        i += if takes_next { 2 } else { 1 };
-    }
-    let mut targets = logs;
-    match document.as_deref() {
-        Some("-") => {}
-        Some(file) => targets.push(file.to_string()),
-        None if !spider => targets.push(prefix.unwrap_or_else(|| ".".to_string())),
-        None => {}
-    }
-    targets
 }
 
 /// Returns true only for heredocs that redirect to files (the dangerous pattern).
@@ -613,10 +520,10 @@ fn resolve_path_for_comparison(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn tee_targets(command: &str) -> Vec<String> {
-    lean_ctx::core::shell_allowlist::extract_all_commands_pub(command)
+    lean_ctx_shell_policy::extract_all_commands_pub(command)
         .into_iter()
         .filter_map(|segment| {
-            let tokens = lean_ctx::core::shell_allowlist::shell_tokenize(segment.trim());
+            let tokens = lean_ctx_shell_policy::shell_tokenize(segment.trim());
             let first = tokens.first()?;
             if first.rsplit('/').next().unwrap_or(first) != "tee" {
                 return None;

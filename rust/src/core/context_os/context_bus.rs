@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
+use lean_ctx_time::{OffsetDateTime, UtcDateTime};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -134,7 +134,7 @@ pub struct ContextEventV1 {
     pub channel_id: String,
     pub kind: String,
     pub actor: Option<String>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: UtcDateTime,
     pub version: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<i64>,
@@ -237,8 +237,10 @@ impl TopicFilter {
 
 fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEventV1> {
     let ts_str: String = row.get(5)?;
-    let ts = DateTime::parse_from_rfc3339(&ts_str)
-        .map_or_else(|_| Utc::now(), |d| d.with_timezone(&Utc));
+    let ts = OffsetDateTime::parse_from_rfc3339(&ts_str).map_or_else(
+        |_| UtcDateTime::now(),
+        lean_ctx_time::OffsetDateTime::to_utc,
+    );
     let payload_str: String = row.get(6)?;
     let payload: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
     let kind_str: String = row.get(3)?;
@@ -265,6 +267,14 @@ fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContextEventV1> {
 #[derive(Clone)]
 pub struct ContextBus {
     inner: Arc<Inner>,
+}
+
+/// A legacy event that passed storage admission, with the exact payload it is
+/// stored as. Built by [`ContextBus::admit_legacy_observation`].
+#[derive(Clone, Debug)]
+pub(crate) struct AdmittedLegacyObservation {
+    pub(crate) event: LeanCtxEvent,
+    pub(crate) payload_json: String,
 }
 
 const STREAM_CHANNEL_SIZE: usize = 256;
@@ -539,16 +549,51 @@ impl ContextBus {
         producer_instance: &str,
         event: &LeanCtxEvent,
     ) -> Result<i64, ObservationPersistenceError> {
+        let payload = Self::admit_legacy_observation(event)?;
+        self.append_admitted_legacy_observation(producer_instance, &payload)
+    }
+
+    /// The storage admission half of [`Self::append_legacy_observation`]: the
+    /// payload a legacy event is stored as, once admission keeps it verbatim.
+    /// Runs on the producer's thread, under the producer's policy view, so a
+    /// detached writer (`events::emit_compatibility` in a serving process)
+    /// persists exactly what the producer admitted.
+    pub(crate) fn admit_legacy_observation(
+        event: &LeanCtxEvent,
+    ) -> Result<AdmittedLegacyObservation, ObservationPersistenceError> {
         let payload_json = serde_json::to_string(event)?;
         let _: LeanCtxEvent = serde_json::from_str(&payload_json)?;
         super::observation::admit_payload(&payload_json)?;
+        Ok(AdmittedLegacyObservation {
+            event: event.clone(),
+            payload_json,
+        })
+    }
+
+    /// The write half of [`Self::append_legacy_observation`] for a payload
+    /// [`Self::admit_legacy_observation`] already admitted.
+    pub(crate) fn append_admitted_legacy_observation(
+        &self,
+        producer_instance: &str,
+        admitted: &AdmittedLegacyObservation,
+    ) -> Result<i64, ObservationPersistenceError> {
         self.insert_local_observation(
             LocalObservationSource::Legacy,
             producer_instance,
-            event.id,
-            &event.timestamp,
-            &payload_json,
+            admitted.event.id,
+            &admitted.event.timestamp,
+            &admitted.payload_json,
         )
+    }
+
+    /// Holds the observation writer as a long transaction would, so a test can
+    /// show that a producer does not wait for it.
+    #[cfg(test)]
+    pub(crate) fn hold_observation_writer(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.inner
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn insert_local_observation(
@@ -721,7 +766,7 @@ impl ContextBus {
         parent_id: Option<i64>,
         target_agents: Option<Vec<String>>,
     ) -> Option<ContextEventV1> {
-        let ts = Utc::now();
+        let ts = UtcDateTime::now();
         let payload_json = payload.to_string();
         let target_agents_json = encode_target_agents(target_agents.as_deref());
 
@@ -843,7 +888,7 @@ impl ContextBus {
         delivery_id: &str,
         target_agents: Option<Vec<String>>,
     ) -> Result<bool, String> {
-        let ts = Utc::now();
+        let ts = UtcDateTime::now();
         let payload_json = payload.to_string();
         let target_agents_json = encode_target_agents(target_agents.as_deref());
         let (id, version) = {

@@ -196,7 +196,7 @@ mod tests {
     use super::*;
     use crate::core::context_package::save_package;
     use crate::core::session::{Decision, FileTouched, Finding, TaskInfo};
-    use chrono::Utc;
+    use lean_ctx_time::UtcDateTime;
 
     fn sample_session() -> SessionState {
         let mut s = SessionState::new();
@@ -209,12 +209,12 @@ mod tests {
             file: Some("src/main.rs".to_string()),
             line: Some(10),
             summary: "entry point uses tokio".to_string(),
-            timestamp: Utc::now(),
+            timestamp: UtcDateTime::now(),
         });
         s.decisions.push(Decision {
             summary: "use bounded_lock for cache".to_string(),
             rationale: Some("avoid nested block_in_place".to_string()),
-            timestamp: Utc::now(),
+            timestamp: UtcDateTime::now(),
         });
         s.files_touched.push(FileTouched {
             path: "src/lib.rs".to_string(),
@@ -229,6 +229,42 @@ mod tests {
         });
         s.next_steps.push("write tests".to_string());
         s
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_a_dangling_symlink_out_of_the_project() {
+        // A cloned repository can ship `notes.json -> ../outside/.bash_aliases`.
+        // The jail treats the dangling link as a new file name in the project,
+        // so the save itself must not write through it.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("app");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join(".bash_aliases");
+        std::os::unix::fs::symlink("../outside/.bash_aliases", project.join("notes.json")).unwrap();
+
+        let result = save_package(
+            &sample_session(),
+            &project.to_string_lossy(),
+            None,
+            None,
+            Some(&project.join("notes.json")),
+        );
+        assert!(result.is_err(), "save through a dangling link: {result:?}");
+        assert!(!target.exists(), "nothing is written outside the project");
+
+        // A plain destination in the project still works.
+        let saved = save_package(
+            &sample_session(),
+            &project.to_string_lossy(),
+            None,
+            None,
+            Some(&project.join("snapshot.ctx.json")),
+        )
+        .expect("plain save");
+        assert!(saved.exists());
     }
 
     #[test]
@@ -269,7 +305,10 @@ mod tests {
     }
 
     /// AP07-G2: the replay loaded and saved outside the project lock, so
-    /// parallel imports into one project lost each other's facts.
+    /// parallel imports into one project lost each other's facts. Later
+    /// (#2214) the polled project lock failed a waiter behind the others
+    /// ("knowledge lock unavailable"); the replay now queues for a
+    /// `file_lock::Turn` before that lock.
     #[test]
     fn parallel_knowledge_replays_keep_every_fact() {
         use std::sync::{Arc, Barrier};
@@ -282,7 +321,7 @@ mod tests {
             .map(|index| {
                 let package = ContextPackage {
                     format_version: super::super::bundle::FORMAT_VERSION,
-                    created_at: Utc::now(),
+                    created_at: UtcDateTime::now(),
                     project_root: project_root.clone(),
                     session_id: format!("session-{index}"),
                     metadata: super::super::bundle::PackageMetadata {
@@ -306,7 +345,7 @@ mod tests {
                         key: format!("fact-{index}"),
                         value: format!("parallel import number {index}"),
                         confidence: 0.9,
-                        created_at: Utc::now(),
+                        created_at: UtcDateTime::now(),
                     }],
                 };
                 let barrier = Arc::clone(&barrier);

@@ -116,8 +116,8 @@ USAGE:
     lean-ctx                       Start MCP server (stdio)
     lean-ctx serve                 Start MCP server (Streamable HTTP)
     lean-ctx serve --daemon        Start as background daemon (Unix Domain Socket)
-    lean-ctx serve --stop          Stop running daemon
-    lean-ctx serve --status        Show daemon status
+    lean-ctx serve --stop          Stop the active data dir's daemon (exit 1 if none)
+    lean-ctx serve --status        Show the active data dir's daemon status
     lean-ctx -t \"command\"          Track command (full output + stats, no compression)
     lean-ctx -c \"command\"          Execute with compressed output (used by AI hooks)
     lean-ctx -c --raw \"command\"    Execute without compression (full output)
@@ -161,7 +161,9 @@ COMMANDS:
     statusline [--wrap \"<cmd>\"]    Claude Code status line (set up by `init --agent claude`)
     inspect [--last <N>|--task <ID>] [--json]  Why the Context Gateway delivered, changed or withheld sources; --task: one task's plan→delivery→outcome
     gateway why|list|allow-once|revoke <id>  A withheld block of a model request: why, and the human-only override
-    claude-mod [status|install|uninstall]  Claude Code mod: wake-not-poll, Bash shaping, /leanctx (opt-in)
+    computer run|sync-users|diag|unit On a cloud computer: the agent (enrol, meter, SSH grants), the user sync and the diagnostic menu
+    run \"<task>\" [--cloud --model-access own|balance] | list|status|events|logs|stop|fetch <id>  A coding agent on a task in a fresh worktree, here or on your LeanCTX computer
+    claude-mod [status|install|uninstall|code-mode]  Claude Code mod: cockpit, /leanctx, wake-not-poll; Code Mode launcher
     prompt-segment [--shell zsh|bash|fish|plain]  Shell prompt segment (set up by `init --prompt`)
     learning [status]                Local learning-efficacy evidence (export/import: retired, no effect)
     autopilot [status|explain|history|export|evidence|reset]  Personal receipt-validated learning; evidence: per-workload strategy evidence (help for options)
@@ -219,6 +221,14 @@ COMMANDS:
     knowledge import <path> [--merge replace|append|skip-existing]   Import knowledge
     knowledge remove --category <c> --key <k>             Remove a fact
     knowledge status               Knowledge base summary
+    tasks [list|show|propose|decide|claim|update|submit|release|verify|stop] [--json]  The project's tasks (local, or its cloud vault)
+    docs list|show|history|write|move|delete [--json]  The project's doc pages (local, or its cloud vault)
+    activity list --json [--session <id>] [--project-root <p>] [--since <ts>] [--kind <k>]  Per-session activity stream
+    agents [--json]                Coding agents on this machine (version, sign-in, LeanCTX attachment, ACP)
+    bus list|read|post|leases|claim|release|revision --json  The local agent bus (agent-bus/1)
+    presence list --json [--all] [--all-projects]  Local agents on the bus with liveness
+    capabilities --json            Local Read kinds and verbs this Instance supports
+    archive show <id> --json       One archived tool result of this project (archive.entry)
     overview [task]                Project overview (task-contextualized if given)
     explore <query> [--citation] [--depth=N]  Iterative code exploration → file:line citations
     compress [--signatures]        Context compression checkpoint
@@ -262,6 +272,8 @@ COMMANDS:
     compile [--mode=<m>] [--budget=N] Context compilation (knapsack + Boltzmann)
     addon list|search|info|add|remove
                                    Unavailable: marketplace/addon surface is Research
+    decisions list|show|check|new  Recorded team decisions (.leanctx/decisions); check exits 1
+                                   on a violation (--rev A..B | --staged | --diff FILE|-)
     rules sync|diff|lint|status|init
                                    Local rules management; no public cross-agent governance product
     policy list|show|validate|coverage|org  Local policy-pack utilities; organization controls are Research
@@ -276,6 +288,7 @@ PROJECT & AGENT TOOLS:
     repomap [--json] [--max-tokens N] [--limit N]  PageRank-ranked repository map (alias: repo-map)
     glob <pattern> [path]          Find files by glob pattern
     heatmap [--top=N] [--dir=D] [--by=connections|tokens] [--json]  Most-connected / costliest files
+    hotspots [--limit N] [--project-root P] [--json]  Churn × merge changes × reverts × size, with a refactor plan
     call <tool> --project-root <path> --json '<json>' [--json-file <path>]
                                    Invoke one MCP tool from the shell
     ledger <status|reset|evict|prune|push> [args]  Inspect and manage the context ledger
@@ -290,6 +303,8 @@ PROJECT & AGENT TOOLS:
     compact [path]                 Compact agent transcripts (default: ~/.claude/projects)
     agent register|list|presence|show|heartbeat|suspend|resume|decommission|check
                                    Agent identities: registered, attested, revocable
+    client fs-read|fs-write|exec --json --session <id> --agent <id>
+                                   ACP client calls through the Instance (jail, allowlist, receipts)
     instructions --client <id> [--profile <name>] [--json] | --list-clients
                                    Print the agent instructions lean-ctx generates for a client
     provider init|auth|logout|list|check|credentials
@@ -298,9 +313,13 @@ PROJECT & AGENT TOOLS:
     untrust [<path>]               Remove a workspace from the trust store
     harden [options]               Deny native Read/Grep/Glob in IDE configs
   telemetry [status|on|off|show|reset-id|history]  Inspect and control product telemetry
-{hive}    completions <zsh|bash|fish>    Print the shell completion script
+{cloud}    completions <zsh|bash|fish>    Print the shell completion script
     report-issue [--title T] [--description D] [--dry-run] [--include-tee]
                                    Open a GitHub issue with diagnostics (alias: report)
+                                   --include-tee attaches the saved full output of your latest
+                                   command; it can contain file contents and paths. Secrets are
+                                   redacted, but review it (--dry-run saves the report) first
+    report sign|verify --json      Sign the savings report digest, or verify a signed report
                                    Plan, entitlement and usage details
 
 EVIDENCE & MEASUREMENT:
@@ -469,8 +488,8 @@ GITHUB:  https://github.com/yvgude/lean-ctx
         version = env!("CARGO_PKG_VERSION"),
         banner = capability_banner(),
         rc_file = lean_ctx::shell_hook::shell_rc_file(),
-        hive = if lean_ctx_hive::HIVE_AVAILABLE {
-            "    hive connect|status|disconnect|link  Connect this machine to LeanCTX | Hive\n"
+        cloud = if lean_ctx_cloud::CLOUD_AVAILABLE {
+            "    cloud connect|status|disconnect|link  Connect this machine to the cloud\n    models                         List the models your cloud plan includes\n"
         } else {
             ""
         },
@@ -499,12 +518,433 @@ mod tests {
         );
     }
 
-    /// 3.12.0 ships without Hive: `help all` lists it only once the release
+    /// 3.12.0 ships without Cloud: `help all` lists it only once the release
     /// switch is on.
     #[test]
-    fn full_help_lists_hive_only_when_available() {
+    fn full_help_lists_cloud_only_when_available() {
         let text = super::full_help_text();
-        assert_eq!(text.contains("hive connect"), lean_ctx_hive::HIVE_AVAILABLE);
+        assert_eq!(
+            text.contains("cloud connect"),
+            lean_ctx_cloud::CLOUD_AVAILABLE
+        );
         assert!(text.contains("    completions <zsh|bash|fish>"));
+    }
+
+    /// Owner decisions 15.11./18.11.: help names no bare "Cloud" and no "Pro"
+    /// product. rc4-105: help no longer names the product "LeanCTX Cloud"
+    /// either. Allowed is only the lowercase word `cloud` (the command name
+    /// and plain wording).
+    #[test]
+    fn help_texts_name_no_cloud_or_pro_product() {
+        const ALLOWED: &[&str] = &["cloud"];
+        let product = regex::Regex::new(r"LeanCTX\s+[Cc]loud").unwrap();
+        fn words(text: &str) -> impl Iterator<Item = &str> {
+            text.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+        }
+        for (name, text) in [
+            ("full", super::full_help_text()),
+            ("concise", super::concise_help_text()),
+        ] {
+            assert!(
+                !product.is_match(&text),
+                "{name} help names the product `LeanCTX Cloud`"
+            );
+            for word in words(&text) {
+                assert!(
+                    !word.eq_ignore_ascii_case("cloud") || ALLOWED.contains(&word),
+                    "{name} help names the retired product `{word}`"
+                );
+                assert!(
+                    !word.eq_ignore_ascii_case("pro"),
+                    "{name} help names the retired `{word}` plan"
+                );
+            }
+        }
+    }
+
+    /// rc4-105 review: the subcommand help texts (`const HELP`/`USAGE`/`MENU`)
+    /// and the completion descriptions follow the same rule as `help all`:
+    /// no "LeanCTX Cloud" (also not across a line break), no capitalised
+    /// "Cloud" mid-text. Sources are scanned so private consts are covered.
+    #[test]
+    fn subcommand_help_and_completions_name_no_cloud_product() {
+        const SOURCES: &[(&str, &str)] = &[
+            ("cloud_cmd.rs", include_str!("../cloud_cmd.rs")),
+            (
+                "cloud_computer_cmd.rs",
+                include_str!("../cloud_computer_cmd.rs"),
+            ),
+            (
+                "cloud_computer_runner.rs",
+                include_str!("../cloud_computer_runner.rs"),
+            ),
+            (
+                "cloud_consent_cmd.rs",
+                include_str!("../cloud_consent_cmd.rs"),
+            ),
+            (
+                "cloud_curate_cmd.rs",
+                include_str!("../cloud_curate_cmd.rs"),
+            ),
+            (
+                "cloud_decisions_cmd.rs",
+                include_str!("../cloud_decisions_cmd.rs"),
+            ),
+            ("cloud_docs_cmd.rs", include_str!("../cloud_docs_cmd.rs")),
+            ("cloud_tasks_cmd.rs", include_str!("../cloud_tasks_cmd.rs")),
+            ("models_cmd.rs", include_str!("../models_cmd.rs")),
+            ("run_cmd.rs", include_str!("../run_cmd.rs")),
+            ("tasks_cmd.rs", include_str!("../tasks_cmd.rs")),
+            (
+                "computer_cmd/mod.rs",
+                include_str!("../computer_cmd/mod.rs"),
+            ),
+            (
+                "computer_cmd/diag.rs",
+                include_str!("../computer_cmd/diag.rs"),
+            ),
+            (
+                "local_read/billing_topup.rs",
+                include_str!("../local_read/billing_topup.rs"),
+            ),
+        ];
+        const COMPLETIONS: &[(&str, &str)] = &[
+            (
+                "spec_account.rs",
+                include_str!("../completions/spec_account.rs"),
+            ),
+            ("spec_team.rs", include_str!("../completions/spec_team.rs")),
+            (
+                "spec_value.rs",
+                include_str!("../completions/spec_value.rs"),
+            ),
+        ];
+        let product = regex::Regex::new(r"LeanCTX\s+(\\\s*)?[Cc]loud").unwrap();
+        let capital = regex::Regex::new(r"\bCloud\b").unwrap();
+        let help_const = regex::Regex::new(
+            r#"(?s)const [A-Z_]*(?:HELP|USAGE|MENU)[A-Z_]*: &str = "(.*?)";\r?\n"#,
+        )
+        .unwrap();
+        let description = regex::Regex::new(r#"description: "([^"]*)""#).unwrap();
+        for (file, source) in SOURCES {
+            let mut seen = 0;
+            for text in help_const.captures_iter(source) {
+                seen += 1;
+                let text = &text[1];
+                assert!(
+                    !product.is_match(text),
+                    "{file}: help names `LeanCTX Cloud`"
+                );
+                assert!(
+                    !capital.is_match(text),
+                    "{file}: help writes `Cloud` capitalised"
+                );
+            }
+            assert!(seen > 0, "{file}: no help const found; update the scan");
+        }
+        for (file, source) in COMPLETIONS {
+            for text in description.captures_iter(source) {
+                let text = &text[1];
+                assert!(
+                    !product.is_match(text),
+                    "{file}: `{text}` names `LeanCTX Cloud`"
+                );
+                assert!(
+                    !capital.is_match(text),
+                    "{file}: `{text}` writes `Cloud` capitalised"
+                );
+            }
+        }
+    }
+
+    /// A string literal found by [`lex`]: where it starts (char index and
+    /// line) and its contents with escapes kept.
+    struct Literal {
+        start: usize,
+        line: usize,
+        text: String,
+    }
+
+    /// Lexes Rust source just far enough to find its string literals: skips
+    /// `//` and nested `/* */` comments and char/byte literals (not
+    /// lifetimes), and reads `"…"`, `b"…"`, `r#"…"#` and `br#"…"#`, so a
+    /// quote outside a string cannot invert the rest of the file, as a
+    /// single `"…"` regex did (!714 review). Also returns the source with
+    /// comments and literal contents blanked (newlines kept), so code
+    /// patterns are not matched inside a fixture string.
+    fn lex(src: &str) -> (Vec<Literal>, String) {
+        let c: Vec<char> = src.chars().collect();
+        let at = |i: usize| c.get(i).copied();
+        let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut masked = c.clone();
+        let mut blank = |from: usize, to: usize| {
+            for x in masked.iter_mut().take(to.min(c.len())).skip(from) {
+                if *x != '\n' {
+                    *x = ' ';
+                }
+            }
+        };
+        let mut out = Vec::new();
+        let (mut i, mut line) = (0, 1);
+        while i < c.len() {
+            let ch = c[i];
+            let raw = match (ch, at(i + 1)) {
+                ('r', _) => Some(i + 1),
+                ('b', Some('r')) => Some(i + 2),
+                _ => None,
+            }
+            .filter(|_| i == 0 || !ident(c[i - 1]))
+            .and_then(|j| {
+                let hashes = c[j..].iter().take_while(|&&h| h == '#').count();
+                (at(j + hashes) == Some('"')).then_some((j, hashes))
+            });
+            let from = i;
+            if ch == '\n' {
+                line += 1;
+                i += 1;
+            } else if ch == '/' && at(i + 1) == Some('/') {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                blank(from, i);
+            } else if ch == '/' && at(i + 1) == Some('*') {
+                let mut depth = 0;
+                while i < c.len() {
+                    if c[i] == '/' && at(i + 1) == Some('*') {
+                        depth += 1;
+                        i += 2;
+                    } else if c[i] == '*' && at(i + 1) == Some('/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        line += usize::from(c[i] == '\n');
+                        i += 1;
+                    }
+                }
+                blank(from, i);
+            } else if ch == '\'' {
+                if at(i + 1) == Some('\\') {
+                    // `'\n'`, `'\''`, `'\u{22}'`: past the escaped char,
+                    // then to the closing quote.
+                    i += 3;
+                    while i < c.len() && c[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                } else if at(i + 2) == Some('\'') {
+                    i += 3; // `'x'`, also `'"'`
+                } else {
+                    i += 1; // a lifetime `'a`
+                }
+                blank(from + 1, i.saturating_sub(1));
+            } else if let Some((j, hashes)) = raw {
+                let closes = |k: usize| c[k] == '"' && (1..=hashes).all(|h| at(k + h) == Some('#'));
+                let (start_line, body) = (line, j + hashes + 1);
+                let mut k = body;
+                while k < c.len() && !closes(k) {
+                    line += usize::from(c[k] == '\n');
+                    k += 1;
+                }
+                let end = k.min(c.len());
+                out.push(Literal {
+                    start: from,
+                    line: start_line,
+                    text: c[body..end].iter().collect(),
+                });
+                blank(body, end);
+                i = k + 1 + hashes;
+            } else if ch == '"' {
+                let start_line = line;
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    let len = if c[i] == '\\' { 2 } else { 1 };
+                    line += c.iter().skip(i).take(len).filter(|&&x| x == '\n').count();
+                    i += len;
+                }
+                let end = i.min(c.len());
+                out.push(Literal {
+                    start: from,
+                    line: start_line,
+                    text: c[from + 1..end].iter().collect(),
+                });
+                blank(from + 1, end);
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        (out, masked.into_iter().collect())
+    }
+
+    fn names_leanctx_cloud(text: &str) -> bool {
+        static PRODUCT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        PRODUCT
+            .get_or_init(|| regex::Regex::new(r"LeanCTX\s+(\\\s*)?[Cc]loud").unwrap())
+            .is_match(text)
+    }
+
+    /// Lines of the string literals in `src` that name "LeanCTX Cloud",
+    /// outside every inline `#[cfg(test)] mod … { … }` block (found in code
+    /// only, other attributes may sit between; the block ends at its
+    /// matching `}`, so code after it is scanned again), and whether a
+    /// probe literal appended after the whole source came out last, i.e.
+    /// the lexer stayed in step through the entire file and every test
+    /// block closed.
+    fn product_hits(src: &str) -> (Vec<usize>, bool) {
+        static TEST_MOD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let test_mod = TEST_MOD.get_or_init(|| {
+            regex::Regex::new(
+                r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{",
+            )
+            .unwrap()
+        });
+        let (literals, masked) = lex(&format!("{src}\n\"LeanCTX Cloud probe\"\n"));
+        // Test blocks as char ranges: from the attribute to the `}` that
+        // closes the module's `{`. Braces in strings, comments and char
+        // literals are blanked in `masked`, so the count holds.
+        let chars: Vec<char> = masked.chars().collect();
+        let mut blocks = Vec::new();
+        let mut from = 0;
+        while let Some(m) = test_mod.find_at(&masked, from) {
+            let start = masked[..m.start()].chars().count();
+            let mut i = masked[..m.end()].chars().count();
+            let mut depth = 1;
+            while i < chars.len() && depth > 0 {
+                depth += usize::from(chars[i] == '{');
+                depth -= usize::from(chars[i] == '}');
+                i += 1;
+            }
+            blocks.push(start..i);
+            from = masked
+                .char_indices()
+                .nth(i)
+                .map_or(masked.len(), |(byte, _)| byte);
+        }
+        let in_step = literals.last().is_some_and(|l| {
+            l.text == "LeanCTX Cloud probe" && !blocks.iter().any(|b| b.contains(&l.start))
+        });
+        let hits = literals
+            .iter()
+            .take(literals.len().saturating_sub(1))
+            .filter(|l| !blocks.iter().any(|b| b.contains(&l.start)))
+            .filter(|l| names_leanctx_cloud(&l.text))
+            .map(|l| l.line)
+            .collect();
+        (hits, in_step)
+    }
+
+    /// The lexer stays in step after every construct that tripped the regex
+    /// pairing (!714 review): each fixture must report exactly the hit on
+    /// the line after it; a hit inside a comment or inside an inline test
+    /// module is no hit, code after a test module (also with nested braces)
+    /// is scanned, and a test module inside a fixture string is no module.
+    #[test]
+    fn string_literal_lexer_survives_quotes_outside_strings() {
+        let fixtures = [
+            r#"let q = '"';"#,
+            r#"x(); // ""#,
+            r##"let s = r#"a"b"#;"##,
+            r###"let s = br##"x"#y"##;"###,
+            r#"/* " */"#,
+            r#"/* /* " */ " */"#,
+            "fn f<'a>(x: &'a str) -> &'a str { x }",
+            r#"let b = b'"';"#,
+            r"let e = '\'';",
+            r"let u = '\u{22}';",
+            r#"let s = "a\"b // /*";"#,
+            "let r#type = 1;",
+            "let s = r#\"\n#[cfg(test)]\nmod tests {\n\"#;",
+        ];
+        for fixture in fixtures {
+            let source = format!("{fixture}\n\"LeanCTX Cloud\"");
+            let line = fixture.lines().count() + 1;
+            assert_eq!(
+                product_hits(&source),
+                (vec![line], true),
+                "after `{fixture}`"
+            );
+        }
+        for (source, expected) in [
+            ("// \"LeanCTX Cloud\"", vec![]),
+            ("/* \"LeanCTX Cloud\" */", vec![]),
+            ("let s = r#\"LeanCTX Cloud\"#;", vec![1]),
+            ("let s = \"LeanCTX \\\n    Cloud\";", vec![1]),
+            (
+                "#[cfg(test)]\n#[cfg(feature = \"x\")]\nmod tests {\n    \"LeanCTX Cloud\"\n}",
+                vec![],
+            ),
+            ("#[cfg(test)]\nmod tests;\n\"LeanCTX Cloud\"", vec![3]),
+            // !714 review 2: code after a test block is scanned again.
+            (
+                "#[cfg(test)]\nmod failpoints {\n    fn f() { \"LeanCTX Cloud\"; }\n}\nfn g() { \"LeanCTX Cloud\"; }",
+                vec![5],
+            ),
+            (
+                "#[cfg(test)]\nmod a {\n    mod b { fn f() { let c = '}'; \"x\"; } }\n    \"LeanCTX Cloud\"\n}\n\"LeanCTX Cloud\"",
+                vec![6],
+            ),
+            (
+                "#[cfg(test)]\nmod a { \"LeanCTX Cloud\" }\nfn m() {}\n#[cfg(test)]\nmod b { \"LeanCTX Cloud\" }\n\"LeanCTX Cloud\"",
+                vec![6],
+            ),
+        ] {
+            assert_eq!(product_hits(source), (expected, true), "in `{source}`");
+        }
+    }
+
+    /// !713 review: the help scans above miss error and status messages, so
+    /// three of them still said "LeanCTX Cloud". This one lexes every string
+    /// literal in the workspace's non-test sources (engine and all crates):
+    /// comments, inline `#[cfg(test)] mod … { … }` blocks, `*tests.rs` and
+    /// `tests_*.rs` files and `tests/` directories are skipped, so ban lists
+    /// and fixtures stay allowed. A probe literal appended to every file
+    /// must come out last, so the lexer cannot go blind silently.
+    #[test]
+    fn no_string_literal_names_the_leanctx_cloud_product() {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let mut roots = vec![workspace.join("src")];
+        for entry in std::fs::read_dir(workspace.join("crates")).unwrap() {
+            roots.push(entry.unwrap().path().join("src"));
+        }
+        let mut scanned = 0;
+        let mut found = Vec::new();
+        let mut blind = Vec::new();
+        for root in roots.iter().filter(|r| r.is_dir()) {
+            for entry in walkdir::WalkDir::new(root) {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if !name.ends_with(".rs")
+                    || name.ends_with("tests.rs")
+                    || name.starts_with("tests_")
+                    || path.components().any(|c| c.as_os_str() == "tests")
+                {
+                    continue;
+                }
+                let rel = path.strip_prefix(&workspace).unwrap_or(path).display();
+                let (hits, in_step) = product_hits(&std::fs::read_to_string(path).unwrap());
+                if !in_step {
+                    blind.push(rel.to_string());
+                }
+                found.extend(hits.into_iter().map(|line| format!("{rel}:{line}")));
+                scanned += 1;
+            }
+        }
+        assert!(
+            scanned > 100,
+            "only {scanned} sources scanned; update the walk"
+        );
+        assert!(blind.is_empty(), "the lexer lost step in {blind:?}");
+        assert!(
+            found.is_empty(),
+            "user-facing strings name `LeanCTX Cloud` (say \"the Cloud\"): {found:?}"
+        );
     }
 }

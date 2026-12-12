@@ -64,15 +64,35 @@ pub(crate) struct Bundle {
 }
 
 fn host_target() -> Result<&'static str> {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("aarch64", "macos") => Ok("aarch64-apple-darwin"),
-        ("x86_64", "macos") => Ok("x86_64-apple-darwin"),
-        ("aarch64", "linux") if cfg!(target_env = "gnu") => Ok("aarch64-unknown-linux-gnu"),
-        ("x86_64", "linux") if cfg!(target_env = "gnu") => Ok("x86_64-unknown-linux-gnu"),
-        ("aarch64", "linux") if cfg!(target_env = "musl") => Ok("aarch64-unknown-linux-musl"),
-        ("x86_64", "linux") if cfg!(target_env = "musl") => Ok("x86_64-unknown-linux-musl"),
-        ("x86_64", "windows") if cfg!(target_env = "msvc") => Ok("x86_64-pc-windows-msvc"),
-        _ => Err(InstallError::Archive),
+    let env = if cfg!(target_env = "gnu") {
+        "gnu"
+    } else if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        ""
+    };
+    package_target(std::env::consts::ARCH, std::env::consts::OS, env)
+        .ok_or(InstallError::PlatformUnavailable)
+}
+
+/// The package target a host of this architecture, OS and C environment
+/// runs. A runtime is a separate executable spoken to over stdin/stdout, so
+/// only the OS has to run it: on Linux the C library decides (a glibc binary
+/// does not run on musl), on Windows any x86_64 host runs the MSVC package.
+/// The official `x86_64-pc-windows-gnu` build has no package of its own and
+/// would otherwise report every Cockpit as `verification_failed` (#2203).
+fn package_target(arch: &str, os: &str, env: &str) -> Option<&'static str> {
+    match (arch, os, env) {
+        ("aarch64", "macos", _) => Some("aarch64-apple-darwin"),
+        ("x86_64", "macos", _) => Some("x86_64-apple-darwin"),
+        ("aarch64", "linux", "gnu") => Some("aarch64-unknown-linux-gnu"),
+        ("x86_64", "linux", "gnu") => Some("x86_64-unknown-linux-gnu"),
+        ("aarch64", "linux", "musl") => Some("aarch64-unknown-linux-musl"),
+        ("x86_64", "linux", "musl") => Some("x86_64-unknown-linux-musl"),
+        ("x86_64", "windows", "msvc" | "gnu") => Some("x86_64-pc-windows-msvc"),
+        _ => None,
     }
 }
 
@@ -95,7 +115,8 @@ fn authenticated(
             b"leanctx-runtime-channel-v1\0"
         },
     )?;
-    let catalog: Catalog = serde_json::from_slice(raw).map_err(|_| InstallError::Manifest)?;
+    let catalog: Catalog =
+        serde_json::from_slice(raw).map_err(|_| InstallError::ChannelMismatch)?;
     if catalog.schema
         != if production {
             "leanctx.runtime-channel/v2"
@@ -108,7 +129,7 @@ fn authenticated(
         || catalog.releases.is_empty()
         || catalog.releases.len() > 8
     {
-        return Err(InstallError::Manifest);
+        return Err(InstallError::ChannelMismatch);
     }
     let mut targets = std::collections::BTreeSet::new();
     if catalog.releases.iter().any(|release| {
@@ -116,7 +137,7 @@ fn authenticated(
             || !super::is_digest(&release.manifest_sha256, 64)
             || !super::is_digest(&release.artifact_key_hex, 64)
     }) {
-        return Err(InstallError::Manifest);
+        return Err(InstallError::ChannelMismatch);
     }
     Ok(catalog)
 }
@@ -211,13 +232,110 @@ pub(super) fn now_ms() -> Result<u64> {
     u64::try_from(elapsed.as_millis()).map_err(|_| InstallError::State)
 }
 
+/// Whether a sync also loads the companion files of a v4 package (its
+/// model set, hundreds of megabytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Companions {
+    /// In the same call (an explicit install).
+    Inline,
+    /// Not in this call: setup installs the runtime only and the
+    /// companions load later in the background ([`load_companions`]).
+    Later,
+}
+
+/// `semantic_models_reason` of a sync that left the companions for later.
+pub(super) const COMPANIONS_LATER: &str = "companions_later";
+
 pub(super) fn sync(
     urls: [&str; 2],
     key: &[u8; 32],
     root: &std::path::Path,
     expected: &str,
+    companions: Companions,
 ) -> Result<serde_json::Value> {
-    sync_kind(super::RuntimeKind::Intelligence, urls, key, root, expected)
+    sync_kind(
+        super::RuntimeKind::Intelligence,
+        urls,
+        key,
+        root,
+        expected,
+        companions,
+    )
+}
+
+/// A channel catalog installs only while it is unexpired and expires at most
+/// seven days ahead; anything else is its own error, never a manifest one:
+/// an expired one is `ChannelExpired`, one with a longer window
+/// `ChannelMismatch`.
+pub(super) fn fresh_for(expires_unix_ms: u64, now: u64) -> Result<()> {
+    match expires_unix_ms.checked_sub(now) {
+        None | Some(0) => Err(InstallError::ChannelExpired),
+        Some(remaining) if remaining > 7 * 24 * 60 * 60 * 1000 => {
+            Err(InstallError::ChannelMismatch)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// The channel's catalog, authenticated and fresh.
+fn fetch_catalog(
+    urls: [&str; 2],
+    key: &[u8; 32],
+    root: &std::path::Path,
+    expected: &str,
+) -> Result<(
+    Vec<u8>,
+    Vec<u8>,
+    super::rotation::TrustedRoot,
+    Catalog,
+    bool,
+)> {
+    channel::validate_urls(&urls)?;
+    let production = super::bootstrap::production_key(root)?;
+    if production.is_some_and(|anchor| anchor != *key) {
+        return Err(InstallError::Policy);
+    }
+    let trusted = install::channel_trust(root, expected, key)?;
+    let raw = channel::fetch(urls[0], 65_536)?;
+    let signature = channel::fetch(urls[1], 64)?;
+    let catalog = authenticated(&raw, &signature, &trusted.key, production.is_some())?;
+    fresh_for(catalog.expires_unix_ms, now_ms()?)?;
+    Ok((raw, signature, trusted, catalog, production.is_some()))
+}
+
+/// This host target's release in `catalog`.
+fn host_release(catalog: &Catalog) -> Result<&Release> {
+    let target = host_target()?;
+    catalog
+        .releases
+        .iter()
+        .find(|release| release.target == target)
+        .ok_or(InstallError::PlatformUnavailable)
+}
+
+/// Load the companions of the active package that setup left for later,
+/// from the location the authenticated catalog names for it. `Ok(false)`
+/// when the channel no longer names this package (the next install
+/// updates it) or names no companion location.
+pub(super) fn load_companions(
+    urls: [&str; 2],
+    key: &[u8; 32],
+    root: &std::path::Path,
+    active: &super::VerifiedPackage,
+    wanted: &dyn Fn() -> bool,
+) -> Result<bool> {
+    let selected = active.receipt.manifest_sha256.as_str();
+    let (_, _, _, catalog, _) = fetch_catalog(urls, key, root, selected)?;
+    let release = host_release(&catalog)?;
+    if release.manifest_sha256 != selected {
+        return Ok(false);
+    }
+    install::install_channel_companions_while(
+        root,
+        active,
+        release.semantic_models_url.as_deref(),
+        wanted,
+    )
 }
 
 /// Install the release of this host's target from the catalog of `kind`;
@@ -228,29 +346,11 @@ pub(super) fn sync_kind(
     key: &[u8; 32],
     root: &std::path::Path,
     expected: &str,
+    companions: Companions,
 ) -> Result<serde_json::Value> {
-    channel::validate_urls(&urls)?;
-    let production = super::bootstrap::production_key(root)?;
-    if production.is_some_and(|anchor| anchor != *key) {
-        return Err(InstallError::Policy);
-    }
-    let trusted = install::channel_trust(root, expected, key)?;
-    let raw = channel::fetch(urls[0], 65_536)?;
-    let signature = channel::fetch(urls[1], 64)?;
-    let catalog = authenticated(&raw, &signature, &trusted.key, production.is_some())?;
-    let remaining = catalog
-        .expires_unix_ms
-        .checked_sub(now_ms()?)
-        .ok_or(InstallError::Manifest)?;
-    if remaining == 0 || remaining > 7 * 24 * 60 * 60 * 1000 {
-        return Err(InstallError::Manifest);
-    }
-    let target = host_target()?;
-    let release = catalog
-        .releases
-        .iter()
-        .find(|release| release.target == target)
-        .ok_or(InstallError::Archive)?;
+    let (raw, signature, trusted, catalog, production) = fetch_catalog(urls, key, root, expected)?;
+    let production = production.then_some(());
+    let release = host_release(&catalog)?;
     let receipt = receipt(&catalog, &raw, &trusted.key);
     receipt.admit(None, &trusted, true, false)?;
     let artifact_key = trust_key(&release.artifact_key_hex)?;
@@ -295,7 +395,10 @@ pub(super) fn sync_kind(
         &data.signature,
         Some(&admission),
     )?;
-    if package.semantic.is_some() {
+    if package.semantic.is_some() && companions == Companions::Later {
+        result["semantic_models"] = "set_not_present".into();
+        result["semantic_models_reason"] = COMPANIONS_LATER.into();
+    } else if package.semantic.is_some() {
         // The package is installed and selected. Its model set is a separate
         // step that can only add semantic detectors: a companion that cannot
         // be fetched or does not verify leaves the package as "set not
@@ -348,7 +451,7 @@ pub(super) fn import_kind(
         .releases
         .iter()
         .find(|release| release.target == target)
-        .ok_or(InstallError::Archive)?;
+        .ok_or(InstallError::PlatformUnavailable)?;
     let receipt = receipt(&catalog, &bundle.catalog, &trusted.key);
     receipt.admit(None, &trusted, false, false)?;
     let artifact_key = trust_key(&release.artifact_key_hex)?;
@@ -398,4 +501,36 @@ pub(super) fn import_kind(
     result["channel"] = serde_json::to_value(&receipt).map_err(|_| InstallError::State)?;
     result["artifact_key_hex"] = release.artifact_key_hex.clone().into();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::package_target;
+
+    #[test]
+    fn a_windows_gnu_host_runs_the_msvc_package() {
+        // #2203: the official windows-gnu build looked for a package target
+        // no channel publishes, so every Cockpit failed verification.
+        for env in ["msvc", "gnu"] {
+            assert_eq!(
+                package_target("x86_64", "windows", env),
+                Some("x86_64-pc-windows-msvc"),
+                "{env}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_keeps_the_c_library_of_the_host() {
+        assert_eq!(
+            package_target("x86_64", "linux", "gnu"),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            package_target("aarch64", "linux", "musl"),
+            Some("aarch64-unknown-linux-musl")
+        );
+        assert_eq!(package_target("x86_64", "linux", ""), None);
+        assert_eq!(package_target("aarch64", "windows", "msvc"), None);
+    }
 }

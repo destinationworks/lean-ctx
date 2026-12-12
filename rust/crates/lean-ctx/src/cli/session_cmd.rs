@@ -8,6 +8,19 @@ use super::common::{format_tokens_cli, load_shell_history};
 pub fn cmd_session_action(args: &[String]) {
     let action = args.first().map(String::as_str);
 
+    // Local Read v1: an app session's counters and cost as JSON.
+    if let Some(kind @ ("stats" | "cost")) = action
+        && super::local_read::wants_json(args)
+    {
+        super::local_read::session::run(kind, &args[1..]);
+        return;
+    }
+    // The proxy's per-session token ledger (`session-usage-v1`).
+    if action == Some("usage") && super::local_read::wants_json(args) {
+        super::local_read::session_usage::run(&args[1..]);
+        return;
+    }
+
     match action {
         Some("task") => {
             let desc = args.get(1).map_or("(no description)", String::as_str);
@@ -137,12 +150,51 @@ pub fn cmd_session_action(args: &[String]) {
             });
             super::common::print_released(&out);
         }
+        Some("readset") => cmd_session_readset(&args[1..]),
         None => {
             cmd_session_legacy();
         }
         Some(other) => {
             eprintln!("Unknown session action: {other}");
             print_session_help();
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `session readset --json [--root DIR] [--id ID]...`: the files the latest
+/// session of DIR (default: the current directory), or the named sessions,
+/// read, relative to DIR. Read by `scripts/eccp-envelope` (ECCP
+/// `observed_reads`). Exit 1 when there is no such session.
+fn cmd_session_readset(args: &[String]) {
+    let mut root = None;
+    let mut ids = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--json" => {}
+            "--root" => root = rest.next().map(std::path::PathBuf::from),
+            "--id" => ids.extend(rest.next().cloned()),
+            other => {
+                eprintln!("session readset: unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(root) = root.or_else(|| std::env::current_dir().ok()) else {
+        eprintln!("session readset: no project root");
+        std::process::exit(2);
+    };
+    match lean_ctx_ext::core::session_readset::load(&root, &ids) {
+        Ok(set) => match serde_json::to_string_pretty(&set) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("session readset: {error}");
+                std::process::exit(1);
+            }
+        },
+        Err(error) => {
+            eprintln!("session readset: {error}");
             std::process::exit(1);
         }
     }
@@ -245,6 +297,8 @@ Usage:
   lean-ctx session load [session-id]    Load a session (latest if no ID)
   lean-ctx session status               Show session status
   lean-ctx session reset|new            Reset session
+  lean-ctx session readset --json [--root DIR] [--id ID]...
+                                        Files the session read (ECCP observed_reads)
 
 Examples:
   lean-ctx session task \"implement JWT authentication\"

@@ -1,7 +1,7 @@
 # Installation Matrix (Setup / Init / Update)
 
 > **Status: local Engine implementation matrix.** LeanCTX is the **Context Gateway for AI Systems**.
-> **Control what your AI can see.** This reference describes supported local
+> **Less context. More intelligence.** This reference describes supported local
 > LeanCTX | OSS integration behavior; it is not a general release or
 > performance guarantee. See [current positioning](../POSITIONING_CANONICAL.md).
 
@@ -69,9 +69,9 @@ Legend:
 | VS Code (`vscode`) | `~/Library/Application Support/Code/User/mcp.json` (macOS) · `~/.config/Code/User/mcp.json` (Linux) — native MCP, written by `setup` | `~/Library/Application Support/Code/User/.../copilot-instructions.md` | — | — |
 | GitHub Copilot CLI (`copilot`) | `~/.copilot/mcp-config.json` | (Copilot CLI reads MCP server instructions) | `~/.copilot` Bash hook (Hybrid) | — |
 | JetBrains (`jetbrains`) | `~/.jb-mcp.json` (snippet — **manual paste**, no auto-wiring) | `~/.jb-rules/lean-ctx.md` | — | — |
-| Cline (`cline`) | Cline MCP settings JSON | `~/.cline/rules/lean-ctx.md` | — | — |
+| Cline (`cline`) | Cline MCP settings JSON | `~/.cline/rules/lean-ctx.md` | `~/.cline/hooks/PreToolUse` → `hook cline-enforce` (macOS/Linux; never replaces a script of your own) | — |
 | Roo (`roo`) | Roo MCP settings JSON | `~/.roo/rules/lean-ctx.md` | — | — |
-| Kiro (`kiro`) | `~/.kiro/settings/mcp.json` | `~/.kiro/steering/lean-ctx.md` | — | — |
+| Kiro (`kiro`) | `~/.kiro/settings/mcp.json` | `~/.kiro/steering/lean-ctx.md` | `~/.kiro/hooks/lean-ctx.json` (`PreToolUse` → `hook kiro-enforce`) | — |
 | Gemini (`gemini`) | `~/.gemini/settings.json` | `~/.gemini/GEMINI.md` | Gemini hooks (if present) | — |
 | Antigravity (`antigravity`) | `~/.gemini/antigravity/mcp_config.json` | `~/.gemini/antigravity/rules/lean-ctx.md` | — | — |
 | Crush (`crush`) | `~/.config/crush/crush.json` (MCP enabled — Hybrid) | `~/.config/crush/rules/lean-ctx.md` | — | — |
@@ -81,11 +81,13 @@ Legend:
 | Qwen (`qwen`) | `~/.qwen/settings.json` | `~/.qwen/rules/lean-ctx.md` | — | — |
 | Trae (`trae`) | `~/.trae/mcp.json` | `~/.trae/rules/lean-ctx.md` | — | — |
 | CodeWhale (`codewhale`) | `~/.codewhale/mcp.json` — legacy `~/.deepseek/mcp.json` used only when it is the file CodeWhale reads; `DEEPSEEK_MCP_CONFIG` overrides both. Merged into whichever root key (`servers` or `mcpServers`) the file already has | — (project `AGENTS.md`; `instructions = [...]` in `~/.codewhale/config.toml` is user-owned upstream and never written by lean-ctx) | — (hooks are TUI-only with observer/steering semantics — **not** installed) | — |
+| Muse Code (`muse`) | `$XDG_CONFIG_HOME/muse/settings.json`, default `~/.config/muse/settings.json`. Adds `"schema_version": 1` when missing; merged into `mcpServers` (`type: "stdio"`), or into the legacy `mcp_servers` root (`transport: "stdio"`) when the file already uses it — a file carrying both is refused, because Muse disables MCP for it | — (project `AGENTS.md`; no user rules path is documented) | — (closed PreToolUse output schema and an `allow` never skips approval, so rewrites would add prompts — **not** installed) | — |
 | Amazon Q (`amazonq`) | `~/.aws/amazonq/default.json` | `~/.aws/amazonq/rules/lean-ctx.md` | — | — |
 | Verdent (`verdent`) | `~/.verdent/mcp.json` | `~/.verdent/rules/lean-ctx.md` | — | — |
 | Zed (`zed`) | `~/Library/Application Support/Zed/settings.json` (macOS) · `~/.config/zed/settings.json` (Linux) — `context_servers` entry | `<zed-config-dir>/rules/lean-ctx.md` (same OS-aware dir as the settings file) | — | — |
 | Qoder (`qoder`) | `~/.qoder/settings.json` | `~/.qoder/rules/lean-ctx.md` (Hybrid mode) | `~/.qoder/settings.json` Bash hook | — |
 | Aider (`aider`) | `~/.aider/mcp.json` | — (MCP instructions) | — | — |
+| Goose (`goose`) | `~/.config/goose/config.yaml` (Windows: `%APPDATA%\Block\goose\config\config.yaml`) — stdio entry under `extensions` | — (MCP instructions) | — | — |
 | Neovim (`neovim`, mcphub.nvim) | `~/.config/mcphub/servers.json` | — (MCP instructions) | — | — |
 | Emacs (`emacs`, mcp.el) | `~/.emacs.d/mcp.json` | — (MCP instructions) | — | — |
 | Sublime Text (`sublime`) | `~/.config/sublime-text/mcp.json` | — (MCP instructions) | — | — |
@@ -113,7 +115,7 @@ location:
   Zed, Cline, Roo, Continue, Amp, JetBrains, …). See the `build_rules_targets`
   list in `rust/src/rules_inject.rs`.
 - **MCP server instructions** — for MCP-bridge agents that have **no** standard
-  global rules-file convention (**Aider, Neovim/mcphub, Emacs/mcp.el, Sublime**).
+  global rules-file convention (**Aider, Goose, Neovim/mcphub, Emacs/mcp.el, Sublime**).
   These receive the same guidance through the MCP server's `instructions` field
   and tool descriptions, so no (non-functional) rules file is written for them.
   This is intentional, not a gap: writing a rules file an agent never reads

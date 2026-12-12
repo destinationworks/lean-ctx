@@ -1,4 +1,4 @@
-use chrono::Utc;
+use lean_ctx_time::UtcDateTime;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,14 +43,13 @@ fn knowledge_lock(project_hash: &str) -> Arc<Mutex<()>> {
 }
 
 /// Acquires an exclusive, cross-process advisory lock for a project's
-/// knowledge store. The returned file handle holds the lock until it is
-/// dropped; the OS releases it automatically if the process exits (even on
+/// knowledge store. The returned guard holds the lock until it is dropped
+/// and then releases it explicitly; the OS releases it automatically if the process exits (even on
 /// crash), so there are no stale locks. This serializes the read-modify-write
 /// cycle across *separate processes* (parallel CLI invocations, CLI + daemon +
 /// MCP server), complementing the in-process mutex (issue #326).
 #[cfg(feature = "embeddings")]
-fn acquire_file_lock(dir: &Path) -> Option<std::fs::File> {
-    use fs2::FileExt;
+fn acquire_file_lock(dir: &Path) -> Option<crate::core::file_lock::FlockGuard> {
     let lock_path = dir.join(".knowledge.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -65,8 +64,7 @@ fn acquire_file_lock(dir: &Path) -> Option<std::fs::File> {
     }
     // Blocks until every other process holding the lock releases it. A failure
     // here (unsupported FS, etc.) degrades to the in-process lock only.
-    file.lock_exclusive().ok()?;
-    Some(file)
+    crate::core::file_lock::FlockGuard::exclusive(file).ok()
 }
 
 /// Atomically writes `json` to `path` by writing to a unique temp file in the
@@ -225,7 +223,7 @@ impl ProjectKnowledge {
             self.rebuild_index();
         }
 
-        self.updated_at = Utc::now();
+        self.updated_at = UtcDateTime::now();
         true
     }
 
@@ -263,7 +261,10 @@ impl ProjectKnowledge {
         let mut scored: Vec<(usize, &KnowledgeFact)> = self
             .facts
             .iter()
-            .filter(|f| f.valid_until.is_none_or(|t| t > chrono::Utc::now()))
+            .filter(|f| {
+                f.valid_until
+                    .is_none_or(|t| t > lean_ctx_time::UtcDateTime::now())
+            })
             .map(|fact| {
                 let haystack = format!(
                     "{} {} {}",
@@ -454,11 +455,7 @@ impl ProjectKnowledge {
 
         let dir = knowledge_dir(&self.project_hash)?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
+        let _ = crate::core::secure_fs::restrict_to_owner(&dir);
 
         let path = dir.join("knowledge.json");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
@@ -469,7 +466,7 @@ impl ProjectKnowledge {
         super::journal::append(
             &dir,
             &super::journal::diff(&existing.facts, &self.facts),
-            &Utc::now().to_rfc3339(),
+            &UtcDateTime::now().to_rfc3339(),
         );
         Ok(())
     }
@@ -518,9 +515,22 @@ impl ProjectKnowledge {
         project_root: &str,
         f: impl FnOnce() -> T,
     ) -> Result<T, String> {
+        Self::with_store_lock_checked(&hash_project_root(project_root), f)
+    }
+
+    /// [`with_project_lock_checked`](Self::with_project_lock_checked) for
+    /// the store under `hash`.
+    fn with_store_lock_checked<T>(hash: &str, f: impl FnOnce() -> T) -> Result<T, String> {
         use fs2::FileExt;
-        let hash = hash_project_root(project_root);
-        let lock = knowledge_lock(&hash);
+        let dir = knowledge_dir(hash)?;
+        // Parallel writers of this process queue in arrival order and wait
+        // only while the queue stands still; the polled locks below then
+        // bound just the embedding path and other processes. Polled alone,
+        // every writer ahead counted against a waiter's deadline (#2214).
+        let _turn =
+            crate::core::file_lock::take_turn(&dir.join(".knowledge.lock"), KNOWLEDGE_LOCK_WAIT)
+                .ok_or("knowledge lock unavailable")?;
+        let lock = knowledge_lock(hash);
         let deadline = std::time::Instant::now() + KNOWLEDGE_LOCK_WAIT;
         let _guard = loop {
             match lock.try_lock() {
@@ -533,13 +543,12 @@ impl ProjectKnowledge {
                 Err(_) => return Err("knowledge lock unavailable".into()),
             }
         };
-        let dir = knowledge_dir(&hash)?;
         std::fs::create_dir_all(&dir).map_err(|_| "knowledge directory unavailable")?;
         let file = crate::core::policy::diagnostics::open_append(&dir.join(".knowledge.lock"))
             .map_err(|_| "knowledge file lock unavailable")?;
-        loop {
+        let _file = loop {
             match file.try_lock_exclusive() {
-                Ok(()) => break,
+                Ok(()) => break crate::core::file_lock::FlockGuard::from_locked(file),
                 Err(e)
                     if crate::core::file_lock::is_contended(&e)
                         && std::time::Instant::now() < deadline =>
@@ -548,10 +557,8 @@ impl ProjectKnowledge {
                 }
                 Err(_) => return Err("knowledge file lock unavailable".into()),
             }
-        }
-        let output = f();
-        let _ = FileExt::unlock(&file);
-        Ok(output)
+        };
+        Ok(f())
     }
 
     pub fn mutate_locked<T>(
@@ -627,6 +634,113 @@ impl ProjectKnowledge {
             }
             knowledge.save_with_admission(admission)?;
             Ok((knowledge.admit_sources(), out))
+        })?
+    }
+
+    /// Removes the facts `remove` selects from `project_root`'s store, under
+    /// the project's locks. Returns how many.
+    ///
+    /// Only a removal: nothing is added or rewritten, so no policy can be
+    /// violated and none is consulted. That keeps it working where an admitted
+    /// write cannot — a checkout deleted since, or a root other than the
+    /// project an MCP request is bound to — so a fail-closed cleanup (e.g.
+    /// Cloud's account scope) does not get stuck on them. A missing store
+    /// removes nothing. Every store is tried: one that cannot be read or
+    /// written (a damaged `knowledge.json`) is named in the error, by its
+    /// file, after the others were cleaned.
+    pub fn remove_facts_locked(
+        project_root: &str,
+        remove: impl Fn(&KnowledgeFact) -> bool,
+    ) -> Result<usize, String> {
+        let mut removed = 0;
+        let mut failed = Vec::new();
+        for hash in Self::stores_of(project_root)? {
+            match Self::remove_from_store(&hash, project_root, &remove) {
+                Ok(n) => removed += n,
+                Err(error) => failed.push(match knowledge_dir(&hash) {
+                    Ok(dir) => format!("{} ({error})", dir.join("knowledge.json").display()),
+                    Err(_) => error,
+                }),
+            }
+        }
+        if failed.is_empty() {
+            Ok(removed)
+        } else {
+            Err(failed.join("; "))
+        }
+    }
+
+    /// The hashes of the stores that hold `project_root`'s knowledge. For an
+    /// existing checkout its own hash. A deleted one no longer hashes to its
+    /// store (the hash folds in the resolved path and the project identity,
+    /// both gone with the folder), so the stores are found by the root they
+    /// record — a clone at the same place later would otherwise get them back.
+    fn stores_of(project_root: &str) -> Result<Vec<String>, String> {
+        let own = hash_project_root(project_root);
+        if Path::new(project_root).is_dir() {
+            return Ok(vec![own]);
+        }
+        let base = crate::core::data_dir::lean_ctx_data_dir()?.join("knowledge");
+        let entries = match std::fs::read_dir(&base) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(_) => return Err("knowledge directory unavailable".into()),
+        };
+        let wanted = crate::core::pathutil::normalize_tool_path(project_root);
+        let mut hashes = vec![own];
+        for entry in entries {
+            let entry = entry.map_err(|_| "knowledge directory unavailable")?;
+            let Some(hash) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(store) = parse_store_cached(&entry.path().join("knowledge.json")) else {
+                continue;
+            };
+            if crate::core::pathutil::normalize_tool_path(&store.project_root) == wanted {
+                hashes.push(hash);
+            }
+        }
+        hashes.sort();
+        hashes.dedup();
+        Ok(hashes)
+    }
+
+    fn remove_from_store(
+        hash: &str,
+        project_root: &str,
+        remove: &impl Fn(&KnowledgeFact) -> bool,
+    ) -> Result<usize, String> {
+        let dir = knowledge_dir(hash)?;
+        let path = dir.join("knowledge.json");
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(_) => return Err("knowledge input metadata unavailable".into()),
+            Ok(_) => {}
+        }
+        Self::with_store_lock_checked(hash, || {
+            let mut knowledge = parse_store_cached(&path)?;
+            let canonical = |root: &str| {
+                crate::core::pathutil::safe_canonicalize_bounded(Path::new(root), 2000)
+            };
+            if canonical(&knowledge.project_root) != canonical(project_root) {
+                return Err("knowledge input belongs to a different project".into());
+            }
+            let before = knowledge.facts.clone();
+            knowledge.facts.retain(|f| !remove(f));
+            let removed = before.len() - knowledge.facts.len();
+            if removed == 0 {
+                return Ok(0);
+            }
+            hash.clone_into(&mut knowledge.project_hash);
+            knowledge.rebuild_index();
+            let json = serde_json::to_string_pretty(&knowledge).map_err(|e| e.to_string())?;
+            write_json_atomic(&path, &json)?;
+            super::journal::append(
+                &dir,
+                &super::journal::diff(&before, &knowledge.facts),
+                &UtcDateTime::now().to_rfc3339(),
+            );
+            Ok(removed)
         })?
     }
 
@@ -889,7 +1003,7 @@ impl ProjectKnowledge {
                 target.history.truncate(policy.knowledge.max_history);
             }
 
-            target.updated_at = Utc::now();
+            target.updated_at = UtcDateTime::now();
             if super::protection::current(target_root)?.is_some() {
                 return Err("legacy migration withheld by changed project policy".into());
             }
@@ -897,7 +1011,7 @@ impl ProjectKnowledge {
 
             let legacy_dir = legacy_path.parent().ok_or("legacy directory unavailable")?;
             if legacy_path.exists() {
-                let ts = Utc::now().format("%Y%m%d-%H%M%S");
+                let ts = UtcDateTime::now().format("%Y%m%d-%H%M%S");
                 let backup = legacy_dir.join(format!("knowledge.legacy-empty-root.{ts}.json"));
                 std::fs::hard_link(&legacy_path, &backup)
                     .map_err(|_| "legacy backup could not be preserved")?;
@@ -919,7 +1033,7 @@ mod tests {
     // --- #1802: `auto_capture = false` must hold at the store, not the callers ---
 
     fn machine_fact(category: &str, key: &str) -> KnowledgeFact {
-        let now = chrono::Utc::now();
+        let now = lean_ctx_time::UtcDateTime::now();
         KnowledgeFact {
             anchors: Vec::new(),
             review: None,
@@ -1065,22 +1179,12 @@ mod tests {
         );
 
         drop(held);
-        // `close()` releases the flock synchronously, so the lock IS free here.
-        // Under heavy parallel test load, however, a single non-blocking
-        // `try_lock_exclusive()` can momentarily observe `EWOULDBLOCK` from
-        // scheduling jitter. A short bounded retry removes that flake without
-        // weakening the guarantee: the lock must become acquirable again.
-        let mut reacquired = false;
-        for _ in 0..50 {
-            if second.try_lock_exclusive().is_ok() {
-                reacquired = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // The guard unlocks explicitly before closing, so the lock is free at
+        // once even while a child another test thread spawned still holds a
+        // copy of the descriptor.
         assert!(
-            reacquired,
-            "lock must be acquirable within 500ms of release"
+            second.try_lock_exclusive().is_ok(),
+            "the lock must be acquirable as soon as its guard dropped"
         );
     }
 

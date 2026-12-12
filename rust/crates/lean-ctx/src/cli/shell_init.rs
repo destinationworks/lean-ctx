@@ -331,7 +331,7 @@ pub fn generate_hook_fish(binary: &str) -> String {
         lean_ctx::core::config::ShellActivation::AgentsOnly => "agents-only",
         lean_ctx::core::config::ShellActivation::Off => "off",
     };
-    let alias_list = lean_ctx::rewrite_registry::shell_alias_list();
+    let alias_list = lean_ctx_ext::rewrite_registry::shell_alias_list();
     format!(
         "# lean-ctx shell hook — smart shell mode (track-by-default)\n\
         set -g _lean_ctx_cmds {alias_list}\n\
@@ -488,7 +488,7 @@ pub fn generate_hook_posix(binary: &str) -> String {
         lean_ctx::core::config::ShellActivation::AgentsOnly => "agents-only",
         lean_ctx::core::config::ShellActivation::Off => "off",
     };
-    let alias_list = lean_ctx::rewrite_registry::shell_alias_list();
+    let alias_list = lean_ctx_ext::rewrite_registry::shell_alias_list();
     format!(
         r#"# lean-ctx shell hook — smart shell mode (track-by-default)
 _lean_ctx_cmds=({alias_list})
@@ -737,7 +737,7 @@ fn ensure_bash_login_sources_bashrc() {
             }
         }
         Err(e) => {
-            tracing::warn!("could not update {}: {e}", target.display());
+            eprintln!("lean-ctx: could not update {}: {e}", target.display());
         }
     }
 }
@@ -808,7 +808,7 @@ fi
                 eprintln!("  env.sh: {}", env_sh.display());
             }
         }
-        Err(e) => tracing::warn!("could not write {}: {e}", env_sh.display()),
+        Err(e) => eprintln!("lean-ctx: could not write {}: {e}", env_sh.display()),
     }
 }
 
@@ -828,18 +828,28 @@ fn print_docker_env_hints(is_zsh: bool) {
         return;
     }
 
-    eprintln!();
-    eprintln!("  \x1b[33m⚠  Docker detected — environment hints:\x1b[0m");
+    // Plain text into a log or pipe (launch 09.12.2026, W3 finding 8).
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let hint = |line: &str| {
+        eprintln!(
+            "{}",
+            lean_ctx::core::theme::plain_unless_tty(line.to_string(), tty)
+        );
+    };
+    hint("");
+    hint("  \x1b[33m⚠  Docker detected — environment hints:\x1b[0m");
 
     if !has_bash_env {
-        eprintln!("  For generic bash -c usage (non-interactive shells):");
-        eprintln!("    \x1b[1mENV BASH_ENV=\"{env_sh}\"\x1b[0m");
+        hint("  For generic bash -c usage (non-interactive shells):");
+        hint(&format!("    \x1b[1mENV BASH_ENV=\"{env_sh}\"\x1b[0m"));
     }
     if !has_claude_env {
-        eprintln!("  For Claude Code (sources before each command):");
-        eprintln!("    \x1b[1mENV CLAUDE_ENV_FILE=\"{env_sh}\"\x1b[0m");
+        hint("  For Claude Code (sources before each command):");
+        hint(&format!(
+            "    \x1b[1mENV CLAUDE_ENV_FILE=\"{env_sh}\"\x1b[0m"
+        ));
     }
-    eprintln!();
+    hint("");
 }
 
 pub fn remove_lean_ctx_block(content: &str) -> String {
@@ -1140,7 +1150,7 @@ export EDITOR=vim
         // env lock, and a child shell that inherits nothing but what the
         // test names.
         let _env = lean_ctx::core::data_dir::test_env_lock();
-        assert!(lean_ctx::rewrite_registry::shell_alias_list().contains("git"));
+        assert!(lean_ctx_ext::rewrite_registry::shell_alias_list().contains("git"));
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("lean-ctx");
         std::fs::write(&fake, "#!/bin/sh\necho \"via-lean-ctx $*\"\n").unwrap();
@@ -1169,7 +1179,7 @@ export EDITOR=vim
 
     #[test]
     fn test_posix_shell_has_lean_ctx_mode() {
-        let alias_list = lean_ctx::rewrite_registry::shell_alias_list();
+        let alias_list = lean_ctx_ext::rewrite_registry::shell_alias_list();
         let aliases = r#"
 lean-ctx-mode() {{
     case "${{1:-}}" in

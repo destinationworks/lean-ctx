@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+pub(crate) mod activity;
 pub mod background_shell;
 pub use lean_ctx::core::bounded_lock;
-pub use lean_ctx::core::bypass_hint;
+pub use lean_ctx_ext::core::bypass_hint;
 mod call_identity;
 #[cfg(test)]
 mod catalog_tests;
+#[doc(hidden)]
+pub mod client_sessions;
 pub mod compaction_sync;
 pub mod context_gate;
 #[cfg(test)]
@@ -36,6 +39,9 @@ pub mod role_guard;
 pub use lean_ctx::core::mcp_roots as roots;
 pub mod schema_hook;
 pub(crate) mod shell_approval;
+pub(crate) mod shell_tasks;
+#[cfg(all(test, unix))]
+mod shell_tasks_tests;
 pub use lean_ctx::core::mcp_roots::{derive_project_root_from, derive_project_root_from_cwd};
 use lean_ctx::core::pathutil::has_project_marker;
 pub mod tool_trait;
@@ -51,7 +57,7 @@ use rmcp::ErrorData;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, Implementation, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 

@@ -42,6 +42,7 @@ pub mod cache_attribution;
 pub mod cache_breakpoint;
 pub mod cache_policy;
 pub mod cache_safety;
+pub mod cache_share;
 #[cfg(feature = "http-server")]
 pub(crate) mod cache_ttl;
 pub mod ccr;
@@ -57,6 +58,10 @@ pub mod circuit_breaker;
 #[cfg(feature = "http-server")]
 mod codec;
 pub mod cold_prefix;
+#[cfg(all(test, feature = "http-server"))]
+mod compact_session_tests;
+#[cfg(all(test, feature = "http-server"))]
+mod compact_session_ttl_tests;
 pub mod compress;
 pub mod compress_api;
 pub mod compress_shared;
@@ -97,6 +102,8 @@ mod integration_tests;
 #[cfg(feature = "http-server")]
 mod intent;
 pub mod introspect;
+#[cfg(feature = "http-server")]
+pub mod leanctx_provider;
 #[cfg(feature = "http-server")]
 mod lineage;
 #[cfg(feature = "http-server")]
@@ -183,10 +190,24 @@ pub use server::*;
 /// Hand the proxy's output shaping to the engine's `ctx_shape` tool. The
 /// CLI calls this at start-up; the first registration wins.
 pub fn register_shapers() {
-    lean_ctx::core::output_shapers::register_output_shapers(
-        lean_ctx::core::output_shapers::OutputShapers {
+    lean_ctx_ext::core::output_shapers::register_output_shapers(
+        lean_ctx_ext::core::output_shapers::OutputShapers {
             command: compress::shape_command_output,
             tool: compress::shape_tool_output,
         },
     );
 }
+
+// The integration tests in tests/*.rs, compiled into this crate's unit-test
+// binary instead of a test binary each (each one linked the whole Engine
+// again). A test is `<file stem>::<test>`; `extern crate self` keeps their
+// `lean_ctx_proxy::` paths. Add new ones here (`autotests = false`).
+// They compile against this crate's cfg(test) build and could reach private
+// items, so they use only the public API (no `crate::`, guarded by
+// scripts/tests/test_mr_quick.py). A test that must exercise the production
+// build or the public API only stays a separate test target.
+#[cfg(test)]
+extern crate self as lean_ctx_proxy;
+#[cfg(all(test, feature = "http-server"))]
+#[path = "../tests/trace_correlation.rs"]
+mod trace_correlation;

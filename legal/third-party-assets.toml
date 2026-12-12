@@ -4,11 +4,11 @@ authority = "THIRD_PARTY_NOTICES"
 
 [inputs]
 cargo_lock = "rust/Cargo.lock"
-cargo_lock_sha256 = "f6f1ffbfb6268065c7da0f50461fe3d8da6cd4532aaf53697bce002a9c3e0775"
+cargo_lock_sha256 = "92cec6351441befdaaf7abab3767c6454afbcc1a873f271d69528b0324d7b0b3"
 sbom = "SBOM.cdx.json"
-sbom_sha256 = "f81caf6a3fc7ca4afea4e7a9cf9dd9218351054aa26b880b1dce469ac6456795"
+sbom_sha256 = "301072136b1702adcb16378b450e7c974bd9b77ae72f1ab441e6ab6bcfd32297"
 npm_lock = "packages/pi-lean-ctx/package-lock.json"
-npm_lock_sha256 = "29ddc11be191ab696ad7953593bab94b93f0724653645c00994ad5d8ee794fae"
+npm_lock_sha256 = "e7b7c90898d3eecb8a747bf928066c500310b5af41777f7aa96286934af9392c"
 
 [license_texts]
 mit = """
@@ -36,25 +36,47 @@ SOFTWARE.
 [[assets]]
 id = "vendored-rmcp"
 path = "rust/crates/vendor/rmcp"
-sha256 = "c516ce111faf9d175add0877b5535208e4e7f4df4f48f9012727da7e865f85fa"
-version = "2.0.0"
-source = "https://github.com/modelcontextprotocol/rust-sdk/tree/rmcp-v2.0.0"
+sha256 = "1220c05cbdc78b86cc836640bcd7fedbb05f50f3f635f262fd220266bea978d7"
+version = "3.9.0"
+source = "https://github.com/modelcontextprotocol/rust-sdk/tree/rmcp-v3.9.0"
 spdx = "Apache-2.0"
 license_text_path = "LICENSES/Apache-2.0.txt"
 modified = true
-modification_summary = "LeanCTX carries the local JoinSet response-send drain patch described in rust/Cargo.toml, and an OAuth discovery patch in src/transport/auth.rs (#1391: a 200 status page on the MCP endpoint is not taken as RFC 9728 resource metadata); upstream rmcp 2.0.0 is retained as the provenance base."
+modification_summary = "LeanCTX carries two local patches described in rust/Cargo.toml: a one-shot transport releases its service even when the caller has disconnected (src/transport.rs), and a request without inline lifecycle metadata before initialize is handed back to the caller, which answers -32601 (#1454, src/service/server.rs). It adds regression tests for #1454 (tests/test_stateless_server_requests.rs) and the OAuth discovery status-page case (#1391, src/transport/auth.rs), and SPDX NOASSERTION header lines on the source files that are new since the provenance cut; upstream rmcp 3.9.0 is retained as the provenance base."
 evidence_paths = [
   "rust/crates/vendor/rmcp/Cargo.toml",
+  "rust/crates/vendor/rmcp/src/service/server.rs",
+  "rust/crates/vendor/rmcp/src/transport.rs",
   "rust/crates/vendor/rmcp/src/transport/auth.rs",
+  "rust/crates/vendor/rmcp/tests/test_stateless_server_requests.rs",
+  "rust/Cargo.toml",
+]
+
+[[assets]]
+id = "vendored-oauth2"
+path = "rust/crates/vendor/oauth2"
+sha256 = "70ffab67d09b67133fd302c92fd3fc199023966fb7c0d29c2ac95694c11eb72e"
+version = "5.0.0"
+source = "https://github.com/ramosbugs/oauth2-rs/tree/5.0.0"
+spdx = "MIT OR Apache-2.0"
+license_text_path = "rust/crates/vendor/oauth2/LICENSE-MIT"
+modified = true
+modification_summary = "LeanCTX replaces the chrono dependency (RUSTSEC-2026-0543, unmaintained) with lean-ctx-time: Cargo.toml swaps the chrono dependency for the in-tree lean-ctx-time crate; src/introspection.rs uses lean_ctx_time::UtcDateTime for exp/iat/nbf and adds a private ts_seconds_option serde module mirroring chrono 0.4.45's (integer Unix seconds on the wire, same error texts; instants outside jiff's range -009999-01-02T01:59:59Z..=9999-12-30T22:00:00Z, which chrono accepted, are rejected) plus a wire-format test; src/devicecode.rs uses UtcDateTime for the polling clock (set_time_fn, timeout) and lean_ctx_time::Duration for the timeout conversion. Each change is marked with a LeanCTX comment. Every .rs file carries an SPDX NOASSERTION header line. The package is upstream oauth2 5.0.0 (git f3424b4b2190c83c6d031fdc71eed2351d49e0df) from crates.io; Cargo.toml is upstream Cargo.toml.orig, and the registry Cargo.toml, lock files, .github and VCS metadata are not kept."
+evidence_paths = [
+  "rust/crates/vendor/oauth2/Cargo.toml",
+  "rust/crates/vendor/oauth2/LICENSE-MIT",
+  "rust/crates/vendor/oauth2/LICENSE-APACHE",
+  "rust/crates/vendor/oauth2/src/introspection.rs",
+  "rust/crates/vendor/oauth2/src/devicecode.rs",
   "rust/Cargo.toml",
 ]
 
 [[assets]]
 id = "vendored-rmcp-macros"
 path = "rust/crates/vendor/rmcp-macros"
-sha256 = "35b53c95f9645c7b1e9add853a88213ec1aab59cb42abbd67a83634ff8504ca9"
-version = "2.0.0"
-source = "https://github.com/modelcontextprotocol/rust-sdk/tree/rmcp-v2.0.0"
+sha256 = "bacb37eabbd4087453300dffde0d26c1e4801a9199199c0f5af114bee2080ae7"
+version = "3.9.0"
+source = "https://github.com/modelcontextprotocol/rust-sdk/tree/rmcp-v3.9.0"
 spdx = "Apache-2.0"
 license_text_path = "LICENSES/Apache-2.0.txt"
 modified = false

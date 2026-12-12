@@ -4,14 +4,25 @@
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
-use chrono::Utc;
 
 use lean_ctx::core::knowledge::{AdmissionResult, sort_fact_for_output};
 
-/// The contradiction line of `remember` when the replaced value may not be
-/// delivered now: fixed text, nothing of the replaced value.
-const CONTRADICTION_WITHHELD: &str = "\n⚠ CONTRADICTION: this fact replaced a previous value, \
-     which the context gateway withholds (its source is no longer admitted).";
+/// Longest category or key echoed in the `remember` confirmation. The
+/// reply names the fact (category, key, revision) and never echoes the
+/// stored or the replaced text: hand-offs and agent entries are rewritten
+/// on every wake, and echoing both texts multiplied each write's token
+/// cost (#40).
+const REMEMBER_NAME_ECHO_MAX: usize = 80;
+
+/// `text` capped at `max` characters (char-boundary safe), `…` when cut.
+fn capped(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
 
 pub(crate) fn handle_remember(
     project_root: &str,
@@ -120,40 +131,36 @@ pub(crate) fn handle_remember(
             .find(|f| f.category == cat && f.key == k && f.is_current());
         let rev = current_fact.map_or(1, |f| f.revision_count);
         let conf_count = current_fact.map_or(1, |f| f.confirmation_count);
+        let (cat, k) = (
+            capped(cat, REMEMBER_NAME_ECHO_MAX),
+            capped(k, REMEMBER_NAME_ECHO_MAX),
+        );
+        let size = v.chars().count();
         if contradiction.is_some() {
+            // A new value under the same category and key supersedes the
+            // old one: the normal life of a fact, not a contradiction.
+            // Neither text is echoed — the caller holds the new one, the old
+            // one is archived (and may be withheld by the context gateway).
+            // Contradictions between different facts are the bounded
+            // SIMILAR FACTS advisories below.
             format!(
-                "Updated [{cat}] {k}: {v} → revision {rev} (previous archived, confidence: {:.0}%)",
+                "Updated [{cat}] {k} → revision {rev}: previous value superseded and archived \
+                 ({size} chars, confidence: {:.0}%)",
                 conf * 100.0
             )
         } else if rev > 1 {
             format!(
-                "Confirmed [{cat}] {k}: {v} (revision {rev}, confirmed {conf_count}x, confidence: {:.0}%)",
+                "Confirmed [{cat}] {k} (revision {rev}, confirmed {conf_count}x, {size} chars, \
+                 confidence: {:.0}%)",
                 current_fact.map_or(conf, |f| f.confidence) * 100.0
             )
         } else {
             format!(
-                "Remembered [{cat}] {k}: {v} (revision 1, confidence: {:.0}%)",
+                "Remembered [{cat}] {k} (revision 1, {size} chars, confidence: {:.0}%)",
                 conf * 100.0
             )
         }
     };
-
-    if let Some(c) = &contradiction {
-        // The resolution quotes the value this call replaced — another
-        // fact's text. It is quoted only if that fact may be delivered now
-        // (`fact_served`, asked under the request's root and the store's);
-        // otherwise the line says that a value was replaced and nothing of
-        // it. Category, key and the new value are this call's own arguments.
-        let served =
-            |root: &str| fact_served(root, &c.category, &c.existing_key, &c.existing_value);
-        if served(project_root)
-            && (knowledge.project_root == project_root || served(&knowledge.project_root))
-        {
-            result.push_str(&format!("\n⚠ CONTRADICTION: {}", c.resolution));
-        } else {
-            result.push_str(CONTRADICTION_WITHHELD);
-        }
-    }
 
     // Cross-key advisories only help a genuine insert; a merge already collapsed
     // the closest duplicate, so there is nothing left for the agent to `judge`.
@@ -418,7 +425,7 @@ pub(crate) fn anchor_remembered(
     }
 }
 
-/// Record the capture fields (Hive capture gate: `type`, `steps`,
+/// Record the capture fields (Cloud capture gate: `type`, `steps`,
 /// `commands`, `refs`, `evidence`) a `remember` named on the fact it stored.
 /// Shapes are checked here; whether the fact may leave is the gate's
 /// decision at capture time.
@@ -435,7 +442,7 @@ pub fn capture_remembered(
     // Stored in the C0 2.0 form (`sym:<path>::<symbol>`).
     let mut refs = Vec::with_capacity(fields.refs.len());
     for raw in &fields.refs {
-        let Some(parsed) = lean_ctx_hive::capture::refs::parse(raw) else {
+        let Some(parsed) = lean_ctx_cloud::capture::refs::parse(raw) else {
             return Err(format!(
                 "{raw}: not a reference (file:<path>[#L<a>-<b>], sym:<path>::<symbol>, test:<path>::<name>, commit:<sha>, node:n_<id>, https://…)"
             ));
@@ -464,7 +471,7 @@ pub fn capture_remembered(
         fields.changed_at = if stored == fields {
             fact.capture.changed_at
         } else {
-            Some(chrono::Utc::now())
+            Some(lean_ctx_time::UtcDateTime::now())
         };
         fact.capture = fields;
         true
@@ -478,11 +485,32 @@ pub fn capture_remembered(
 }
 
 /// ` [to verify: …]` for a fact whose anchors no longer hold in
-/// `project_root` (J2), empty for a current or unanchored fact.
+/// `project_root` (J2), plus ` [contradicted]` for a fact judged to
+/// contradict another; empty for a current fact.
 pub(crate) fn to_verify_tag(
     project_root: &str,
     fact: &lean_ctx::core::knowledge::KnowledgeFact,
 ) -> String {
+    let contradicted = fact.review.as_ref().is_some_and(|review| {
+        review.state == lean_ctx::core::knowledge::FactReviewState::Contradicted
+    });
+    let suffix = if contradicted { " [contradicted]" } else { "" };
+    format!("{}{suffix}", anchor_tag(project_root, fact))
+}
+
+/// Append [`super::freshness::NOT_TRUTH_NOTE`] when `out` shows a fact
+/// tagged by [`to_verify_tag`].
+pub(crate) fn with_not_truth_note(mut out: String) -> String {
+    if out.contains(" [to verify: ") || out.contains(" [contradicted]") {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(super::freshness::NOT_TRUTH_NOTE);
+    }
+    out
+}
+
+fn anchor_tag(project_root: &str, fact: &lean_ctx::core::knowledge::KnowledgeFact) -> String {
     if fact.anchors.is_empty() {
         return String::new();
     }
@@ -542,6 +570,33 @@ pub(crate) fn derive_key_from_value(value: &str) -> String {
     }
 }
 
+/// The window of a category listing (`recall` with `category`, #2248): at
+/// most `limit` facts (default: `memory.knowledge.recall_facts_limit`, bounded
+/// by [`KNOWLEDGE_RECALL_FACTS_MAX`](lean_ctx::core::budgets::KNOWLEDGE_RECALL_FACTS_MAX))
+/// after skipping `offset`. Query and bare recall ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecallWindow {
+    pub limit: Option<usize>,
+    pub offset: usize,
+}
+
+impl RecallWindow {
+    pub fn new(limit: Option<usize>, offset: Option<usize>) -> Self {
+        Self {
+            limit,
+            offset: offset.unwrap_or(0),
+        }
+    }
+
+    /// The per-call limit within `1..=KNOWLEDGE_RECALL_FACTS_MAX`, or
+    /// `policy_limit` when the call set none.
+    pub(crate) fn limit_or(self, policy_limit: usize) -> usize {
+        self.limit.map_or(policy_limit, |limit| {
+            limit.clamp(1, lean_ctx::core::budgets::KNOWLEDGE_RECALL_FACTS_MAX)
+        })
+    }
+}
+
 /// Recall in this checkout's store, followed — for a checkout linked to a
 /// project (D01) — by the facts of the project's other checkouts that their
 /// validity class lets this checkout see (`linked`, AP01 §4). A recall
@@ -553,24 +608,33 @@ pub(crate) fn handle_recall(
     session_id: &str,
     mode: Option<&str>,
     as_of: Option<&str>,
+    window: RecallWindow,
 ) -> Result<String, String> {
-    let local = recall_local(project_root, category, query, session_id, mode, as_of)?;
+    let local = recall_local(
+        project_root,
+        category,
+        query,
+        session_id,
+        mode,
+        as_of,
+        window,
+    )?;
     if as_of.is_some() {
         return Ok(local);
     }
-    // X4 (M1, M5): facts of the project's Hive repo (category
-    // `hive/<ns>/<name>`) the agent asked for and got.
-    let hive_facts = local
+    // X4 (M1, M5): facts of the project's Cloud repo (category
+    // `cloud/<ns>/<name>`) the agent asked for and got.
+    let cloud_facts = local
         .lines()
-        .filter(|line| line.starts_with("  [hive/"))
+        .filter(|line| line.starts_with("  [cloud/"))
         .count();
-    if hive_facts > 0 {
+    if cloud_facts > 0 {
         let started =
             lean_ctx::core::session::caller::with_for_project(project_root, |s| s.started_at);
-        lean_ctx_hive::metrics::hive_use::record_delivery(
+        lean_ctx_cloud::metrics::cloud_use::record_delivery(
             project_root,
             started.map(|at| (session_id, at)),
-            hive_facts,
+            cloud_facts,
             true,
         );
     }
@@ -579,11 +643,11 @@ pub(crate) fn handle_recall(
         Some(section) => format!("{local}\n{section}"),
         None => local,
     };
-    // Hive v4 (§3.5.1): the bound vault's replica, when there is one.
+    // Cloud v4 (§3.5.1): the bound vault's replica, when there is one.
     Ok(
         match category
             .is_none()
-            .then(|| lean_ctx_hive::delivery::for_project(project_root, query.unwrap_or("")))
+            .then(|| lean_ctx_cloud::delivery::for_project(project_root, query.unwrap_or("")))
             .flatten()
         {
             Some(vault) => format!("{local}\n{vault}"),
@@ -599,6 +663,7 @@ fn recall_local(
     session_id: &str,
     mode: Option<&str>,
     as_of: Option<&str>,
+    window: RecallWindow,
 ) -> Result<String, String> {
     let Some(mut knowledge) = ProjectKnowledge::load(project_root) else {
         return Ok("No knowledge stored for this project yet.".to_string());
@@ -611,20 +676,27 @@ fn recall_local(
     }
 
     if let Some(cat) = category {
-        let limit = policy.knowledge.recall_facts_limit;
-        let (facts, total) = knowledge.recall_by_category_for_output(cat, limit);
+        let limit = window.limit_or(policy.knowledge.recall_facts_limit);
+        let offset = window.offset;
+        let (facts, total) = knowledge.recall_by_category_window(cat, offset, limit);
+        if total > 0 && facts.is_empty() {
+            return Ok(format!(
+                "No facts in category '{cat}' at offset {offset} ({total} in total)."
+            ));
+        }
         if facts.is_empty() || total == 0 {
             // System 2: archive rehydrate (category-only)
             let rehydrated =
                 rehydrate_from_archives(&mut knowledge, Some(cat), None, session_id, &policy);
             if rehydrated {
-                let (facts2, total2) = knowledge.recall_by_category_for_output(cat, limit);
+                let (facts2, total2) = knowledge.recall_by_category_window(cat, offset, limit);
                 if !facts2.is_empty() && total2 > 0 {
-                    let out2 = format_facts_with_annotations(
+                    let out2 = format_category_window(
                         project_root,
                         &facts2,
                         total2,
-                        Some(cat),
+                        cat,
+                        offset,
                         &knowledge.judged_pairs,
                     );
                     save_knowledge_deferred(knowledge, project_root);
@@ -633,11 +705,12 @@ fn recall_local(
             }
             return Ok(format!("No facts in category '{cat}'."));
         }
-        let out = format_facts_with_annotations(
+        let out = format_category_window(
             project_root,
             &facts,
             total,
-            Some(cat),
+            cat,
+            offset,
             &knowledge.judged_pairs,
         );
         save_knowledge_deferred(knowledge, project_root);
@@ -775,20 +848,22 @@ fn recall_local(
         ));
     }
     out.push_str("→ narrow with query=… or category=…");
-    Ok(out)
+    Ok(with_not_truth_note(out))
 }
 
 /// Parse an `as_of` timestamp: RFC 3339 (`2026-06-01T12:00:00Z`) or a bare
 /// date (`2026-06-01`, interpreted as end-of-day UTC so "as of June 1st"
 /// includes everything recorded during that day).
-pub(crate) fn parse_as_of(raw: &str) -> Result<chrono::DateTime<Utc>, String> {
+pub(crate) fn parse_as_of(raw: &str) -> Result<lean_ctx_time::UtcDateTime, String> {
     let raw = raw.trim();
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Ok(t.with_timezone(&Utc));
+    if let Ok(t) = lean_ctx_time::OffsetDateTime::parse_from_rfc3339(raw) {
+        return Ok(t.to_utc());
     }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        let eod = d.and_hms_opt(23, 59, 59).expect("valid time");
-        return Ok(chrono::DateTime::from_naive_utc_and_offset(eod, Utc));
+    if let Some(eod) = lean_ctx_time::parse_date(raw, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| lean_ctx_time::utc_from_civil(d.at(23, 59, 59, 0)))
+    {
+        return Ok(eod);
     }
     Err(format!(
         "Error: invalid as_of '{raw}'. Use RFC 3339 (2026-06-01T12:00:00Z) or YYYY-MM-DD."
@@ -802,7 +877,7 @@ fn recall_as_of(
     knowledge: &ProjectKnowledge,
     category: Option<&str>,
     query: Option<&str>,
-    at: chrono::DateTime<Utc>,
+    at: lean_ctx_time::UtcDateTime,
     policy: &MemoryPolicy,
 ) -> Result<String, String> {
     let limit = policy.knowledge.recall_facts_limit;
@@ -1097,7 +1172,7 @@ mod tests {
         k.remember("arch", "db", "PostgreSQL", "s1", 0.95, &policy);
         k.facts[0].confirmation_count = 3;
 
-        let before_change = Utc::now();
+        let before_change = UtcDateTime::now();
         // Past Windows' ~15.6 ms clock tick, so the change gets a later stamp.
         std::thread::sleep(std::time::Duration::from_millis(50));
         k.remember("arch", "db", "MySQL", "s2", 0.9, &policy);
@@ -1107,7 +1182,7 @@ mod tests {
         assert!(!past.contains("MySQL"), "past view must hide newer: {past}");
         assert!(past.contains("[superseded]"), "marks history: {past}");
 
-        let now = recall_as_of(&k, None, Some("db"), Utc::now(), &policy).unwrap();
+        let now = recall_as_of(&k, None, Some("db"), UtcDateTime::now(), &policy).unwrap();
         assert!(now.contains("MySQL"), "present view: {now}");
         assert!(!now.contains("PostgreSQL"), "present hides old: {now}");
     }
@@ -1121,7 +1196,7 @@ mod tests {
         k.remember("arch", "db", "PostgreSQL", "s1", 0.9, &policy);
         k.remember("deploy", "host", "AWS", "s1", 0.8, &policy);
 
-        let out = recall_as_of(&k, Some("deploy"), None, Utc::now(), &policy).unwrap();
+        let out = recall_as_of(&k, Some("deploy"), None, UtcDateTime::now(), &policy).unwrap();
         assert!(out.contains("AWS"));
         assert!(!out.contains("PostgreSQL"));
     }
@@ -1139,11 +1214,12 @@ mod tests {
         assert!(out.contains("No facts valid at"), "got: {out}");
     }
 
-    /// The contradiction line quotes the replaced value only while that
-    /// value may be delivered: once the file it is bound to is gone, the
-    /// line is the fixed text and carries nothing of the value.
+    /// #40: a same-key update never quotes the old or the new value,
+    /// whether the replaced value is still served (its bound source file
+    /// exists) or withheld (the file is gone). The reply is the short
+    /// "Updated" line in both cases, with no contradiction text.
     #[test]
-    fn the_contradiction_line_quotes_a_replaced_value_only_while_it_is_served() {
+    fn a_same_key_update_never_quotes_the_old_or_new_value() {
         use lean_ctx::core::archive::bindings::{self, Item};
         use lean_ctx::core::context_admission::stored::lineage_support::{
             governed, project, scoped,
@@ -1180,19 +1256,117 @@ mod tests {
 
         assert!(remember(first).starts_with("Remembered"));
         bind(first);
-        let quoted = remember(second);
-        assert!(quoted.contains("⚠ CONTRADICTION"), "{quoted}");
-        assert!(
-            quoted.contains("RS256"),
-            "a served value is quoted: {quoted}"
-        );
+        let served = remember(second);
+        assert!(served.starts_with("Updated"), "{served}");
+        assert!(!served.contains("RS256"), "{served}");
+        assert!(!served.contains("release captain"), "{served}");
+        assert!(!served.contains("CONTRADICTION"), "{served}");
 
         bind(second);
         std::fs::remove_file(format!("{root}/auth.rs")).expect("delete");
         let withheld = remember(third);
-        assert!(withheld.contains(CONTRADICTION_WITHHELD), "{withheld}");
+        assert!(withheld.starts_with("Updated"), "{withheld}");
         assert!(!withheld.contains("release captain"), "{withheld}");
-        assert!(!withheld.contains("RS256"), "{withheld}");
+        assert!(!withheld.contains("nightly artifact"), "{withheld}");
+        assert!(!withheld.contains("CONTRADICTION"), "{withheld}");
+    }
+
+    /// #40: rewriting a long fact under the same category and key (a
+    /// hand-off, an agent entry) answers with a short, bounded line: key,
+    /// category, revision, superseded — neither the old nor the new text,
+    /// and no contradiction (the same key changing is not one).
+    #[test]
+    fn a_same_key_update_answers_short_without_either_text() {
+        use lean_ctx::core::context_admission::stored::lineage_support::{
+            governed, project, scoped,
+        };
+        use std::fmt::Write as _;
+        let _data = governed();
+        let _community = lean_ctx::core::policy::runtime::TestPolicyOverride::set(None);
+        let (_directory, root) = project();
+        let old = (0..120).fold(String::new(), |mut text, i| {
+            let _ = write!(
+                text,
+                "old-handoff step {i} reviewed the gateway retention path; "
+            );
+            text
+        });
+        let new = (0..120).fold(String::new(), |mut text, i| {
+            let _ = write!(
+                text,
+                "Queen wake {i}: tester accepted branch fix/{i} with the gate green. "
+            );
+            text
+        });
+        let remember = |value: &str| {
+            scoped(&root, || {
+                handle_remember(
+                    &root,
+                    Some("handoff"),
+                    Some("handoff-c-6ba4749e"),
+                    Some(value),
+                    "session-1",
+                    Some(0.9),
+                )
+            })
+        };
+
+        let first = remember(&old);
+        assert!(first.starts_with("Remembered"), "{first}");
+        assert!(first.len() < 300, "{} chars: {first}", first.len());
+        assert!(!first.contains("old-handoff step"), "{first}");
+
+        let updated = remember(&new);
+        assert!(updated.len() < 300, "{} chars: {updated}", updated.len());
+        assert!(
+            updated.starts_with("Updated [handoff] handoff-c-6ba4749e → revision 2"),
+            "{updated}"
+        );
+        assert!(updated.contains("superseded"), "{updated}");
+        assert!(!updated.contains("CONTRADICTION"), "{updated}");
+        assert!(!updated.contains("old-handoff step"), "{updated}");
+        assert!(!updated.contains("Queen wake"), "{updated}");
+
+        let confirmed = remember(&new);
+        assert!(confirmed.starts_with("Confirmed"), "{confirmed}");
+        assert!(confirmed.len() < 300, "{confirmed}");
+        assert!(!confirmed.contains("Queen wake"), "{confirmed}");
+    }
+
+    /// A contradiction between different facts is flagged as a bounded
+    /// preview of the other fact, safe on multi-byte text.
+    #[test]
+    fn a_cross_key_advisory_is_capped() {
+        use lean_ctx::core::context_admission::stored::lineage_support::{
+            governed, project, scoped,
+        };
+        let _data = governed();
+        let _community = lean_ctx::core::policy::runtime::TestPolicyOverride::set(None);
+        let (_directory, root) = project();
+        let base = "Die Webhooks der Zahlungsschnittstelle werden dreimal wiederholt, \
+                    danach landet die Nachricht in der Fehlerwarteschlange für Prüfungen ÄÖÜ";
+        // Word overlap ~0.8: flagged as similar (> 0.35), not merged (< 0.9).
+        let other = base.replace("dreimal", "niemals");
+        let remember = |key: &str, value: &str| {
+            scoped(&root, || {
+                handle_remember(
+                    &root,
+                    Some("architecture"),
+                    Some(key),
+                    Some(value),
+                    "s",
+                    None,
+                )
+            })
+        };
+        remember("webhook-retries", &format!("{} {}", "ä".repeat(56), base));
+        let out = remember("webhook-no-retry", &other);
+        assert!(out.contains("SIMILAR FACTS"), "{out}");
+        assert!(
+            !out.contains("Fehlerwarteschlange"),
+            "capped preview: {out}"
+        );
+        assert!(out.len() < 1000, "{} chars: {out}", out.len());
     }
 
     /// J2: a remembered fact anchors to the code it is about; a change
@@ -1267,8 +1441,8 @@ mod tests {
     }
 
     /// J2: a judged contradiction marks both facts, keeps both current, and
-    /// is lifted from the survivor once one supersedes the other. Hive
-    /// categories (`hive/<ns>/<name>`) contain `/` and are judged too.
+    /// is lifted from the survivor once one supersedes the other. Cloud
+    /// categories (`cloud/<ns>/<name>`) contain `/` and are judged too.
     #[test]
     fn a_judged_contradiction_marks_both_facts_until_one_supersedes() {
         use lean_ctx::core::context_admission::stored::lineage_support::{
@@ -1278,7 +1452,7 @@ mod tests {
         let _data = governed();
         let _community = lean_ctx::core::policy::runtime::TestPolicyOverride::set(None);
         let (_directory, root) = project();
-        let category = "hive/acme/billing";
+        let category = "cloud/acme/billing";
         for (key, value) in [
             ("f.retries", "Webhooks retry three times"),
             ("f.no-retry", "Webhooks are never retried by the gateway"),
@@ -1294,7 +1468,7 @@ mod tests {
                     &root,
                     Some(category),
                     Some("f.retries"),
-                    Some("hive/acme/billing/f.no-retry"),
+                    Some("cloud/acme/billing/f.no-retry"),
                     Some(verdict),
                 )
             })

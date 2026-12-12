@@ -102,8 +102,8 @@ pub fn contract_docs() -> Vec<ContractDoc> {
             1,
             Frozen,
         ),
-        // v2 = binding for 3.12 (LeanCTX | Hive): paid rights only through
-        // Hive, plan checks only in core/hive; v1 stays the record.
+        // v2 = binding for 3.12 (LeanCTX | Cloud): paid rights only through
+        // Cloud, plan checks only in core/cloud; v1 stays the record.
         doc(
             "local-free-invariant-v2",
             "local-free-invariant-v2.md",
@@ -410,6 +410,9 @@ pub fn contract_docs() -> Vec<ContractDoc> {
             1,
             Experimental,
         ),
+        doc("local-read", "local-read-v1.md", 1, Experimental),
+        doc("client-calls", "client-calls-v1.md", 1, Experimental),
+        doc("local-service", "local-service-v1.md", 1, Experimental),
         doc(
             "engine-provider-execution",
             "engine-provider-execution-v1.md",
@@ -434,6 +437,18 @@ pub fn contract_docs() -> Vec<ContractDoc> {
             1,
             Experimental,
         ),
+        doc("change-envelope", "change-envelope-v1.md", 1, Experimental),
+        doc(
+            "change-attestation",
+            "change-attestation-v1.md",
+            1,
+            Experimental,
+        ),
+        doc("managed-config", "managed-config-v1.md", 1, Experimental),
+        doc("app-presence", "app-presence-v1.md", 1, Experimental),
+        doc("task-receipt", "task-receipt-v1.md", 1, Experimental),
+        doc("session-usage", "session-usage-v1.md", 1, Experimental),
+        doc("app-key-bind", "app-key-bind-v1.md", 1, Experimental),
     ]
 }
 

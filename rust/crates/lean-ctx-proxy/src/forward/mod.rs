@@ -20,6 +20,7 @@ mod admission;
 mod driver;
 pub(crate) mod enterprise_headers;
 mod headers;
+mod origin_gate;
 mod prepare;
 pub mod trace_id;
 mod transport;
@@ -56,6 +57,28 @@ pub use pipeline::{CompressionPipeline, PipelineReport, StageReport};
 const HEADROOM_COMPRESSED_HEADER: &str = "x-headroom-compressed";
 const OCLA_BUDGET_SCOPE_HEADER: &str = "x-ocla-budget-scope";
 const ESTIMATED_CHARS_PER_TOKEN: u64 = 4;
+/// The serving provider is not in the Cloud policy's `allowed_providers`.
+const PROVIDER_NOT_ALLOWED: &str = "destination.provider_not_allowed";
+/// The installed Cloud policy cannot be trusted; nothing leaves.
+const PROVIDER_POLICY_UNAVAILABLE: &str = "destination.provider_policy_unavailable";
+
+/// The gateway refusal for a Cloud `allowed_providers` verdict: not allowed
+/// is withheld (403), an untrusted policy is unavailable (503).
+fn provider_policy_refusal(
+    verdict: Result<Option<String>, String>,
+) -> Option<(admitted::GatewayRefusal, String)> {
+    match verdict {
+        Ok(None) => None,
+        Ok(Some(reason)) => Some((
+            admitted::GatewayRefusal::withheld(PROVIDER_NOT_ALLOWED),
+            reason,
+        )),
+        Err(reason) => Some((
+            admitted::GatewayRefusal::unavailable(PROVIDER_POLICY_UNAVAILABLE),
+            reason,
+        )),
+    }
+}
 
 /// Check whether an incoming request was already compressed by Headroom.
 pub(super) fn is_headroom_compressed(parts: &axum::http::request::Parts) -> bool {
@@ -487,6 +510,36 @@ async fn prepare_upstream_request(
         upstream_base,
         route: expected_route.as_ref(),
     };
+    // mz14: model origin / host country / vendor-direct CN, on the expected
+    // destination before admission does any work (rechecked on the final
+    // destination below).
+    let registry_id = parts
+        .extensions
+        .get::<super::providers::RegistryProviderId>()
+        .map(|r| r.id.clone());
+    if let Some(refused) = origin_gate::admit(
+        origin_gate::Destination {
+            base: expected_route
+                .as_ref()
+                .and_then(|r| r.upstream_base.as_deref())
+                .unwrap_or(upstream_base),
+            model: expected_route
+                .as_ref()
+                .map(|r| r.model.as_str())
+                .or_else(|| {
+                    original_parsed
+                        .as_ref()
+                        .and_then(|doc| doc.get("model"))
+                        .and_then(serde_json::Value::as_str)
+                }),
+            registry_id: registry_id.as_deref(),
+        },
+        provider_label,
+        caller_bytes,
+        &trace_id,
+    ) {
+        return Ok(refused);
+    }
     // The caller's path, query and relayed headers leave with the body:
     // admitted first (AP10-C2).
     if let Err(refusal) = admission::admit_target(&parts, original_parsed.as_ref(), leaving).await {
@@ -665,6 +718,43 @@ async fn prepare_upstream_request(
             &trace_id,
         ));
     }
+    // Cloud `security.allowed_providers` (ent2-4) on the host the request is
+    // actually sent to after routing (the same base the wire uses below),
+    // never on a label or registry id from local config; a damaged Cloud
+    // policy refuses (503).
+    let serving_base = prepared
+        .route
+        .as_ref()
+        .and_then(|r| r.upstream_base.as_deref())
+        .unwrap_or(upstream_base);
+    let provider_refusal = provider_policy_refusal(
+        lean_ctx::core::policy::cloud_agents::provider_refusal(serving_base),
+    );
+    if let Some((refusal, reason)) = provider_refusal {
+        tracing::warn!("lean-ctx proxy: {} ({reason})", refusal.message());
+        return Ok(admission::refused(
+            &refusal,
+            provider_label,
+            caller_bytes,
+            &trace_id,
+        ));
+    }
+    if let Some(refused) = origin_gate::admit(
+        origin_gate::Destination {
+            base: serving_base,
+            model: prepared
+                .parsed
+                .as_ref()
+                .and_then(|doc| doc.get("model"))
+                .and_then(serde_json::Value::as_str),
+            registry_id: registry_id.as_deref(),
+        },
+        provider_label,
+        caller_bytes,
+        &trace_id,
+    ) {
+        return Ok(refused);
+    }
     apply_ocla_budget_admission(&parts, prepared.body.len())?;
     let original_size = prepared.original_size;
     let mut compressed_size = prepared.compressed_size;
@@ -716,17 +806,17 @@ async fn prepare_upstream_request(
                 match tokio::time::timeout(
                     std::time::Duration::from_millis(5),
                     tokio::task::spawn_blocking(move || {
-                        lean_ctx::core::knowledge_router::KnowledgeRouter {
+                        lean_ctx_ext::core::knowledge_router::KnowledgeRouter {
                             manifests: Vec::new(),
                             resolvers: vec![std::sync::Arc::new(
-                                lean_ctx::core::knowledge_router::PatternReferenceResolver,
+                                lean_ctx_ext::core::knowledge_router::PatternReferenceResolver,
                             )],
                         }
                         .context_advice(
                             &routing_task_id,
                             &query,
                             &lean_ctx::core::task_spine::TaskProfileLocal::default(),
-                            &lean_ctx::core::knowledge_router::builtin_manifests(),
+                            &lean_ctx_ext::core::knowledge_router::builtin_manifests(),
                             None,
                         )
                     }),
@@ -924,6 +1014,29 @@ async fn prepare_upstream_request(
         .and_then(|v| v.get("model"))
         .and_then(|m| m.as_str())
         .map(str::to_owned);
+    // Cache-share guard (hc25): an open model may only leave for a provider
+    // with a listed cache discount when the policy says "refuse".
+    if let Some(open_model) = model
+        .clone()
+        .or_else(|| super::usage::gemini_model_from_path(parts.uri.path()))
+    {
+        let (provider, is_local) =
+            prepare::serving_identity(&parts, provider_label, upstream_base, route.as_ref());
+        if let Some(code) = super::cache_share::open_model_refusal(&provider, &open_model, is_local)
+        {
+            let refusal = admitted::GatewayRefusal::withheld(code);
+            tracing::warn!(
+                "lean-ctx proxy: {} ({provider}/{open_model})",
+                refusal.message()
+            );
+            return Ok(admission::refused(
+                &refusal,
+                provider_label,
+                caller_bytes,
+                &trace_id,
+            ));
+        }
+    }
     let cache_prompt_hash = super::ocla_cache_bridge::prompt_hash(&body_bytes);
     if let (Some(cache), Some(model)) = (&state.ocla_cache, model.clone())
         && let Some(cached) = cache.try_cache_hit(&model, &cache_prompt_hash, 0.0, 0)

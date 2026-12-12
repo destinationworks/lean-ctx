@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{doctor, status, token_report, uninstall};
-use lean_ctx::{core, heatmap, report, shell};
+use lean_ctx::shell;
+use lean_ctx_ext::{core, heatmap, report};
 use lean_ctx_hooks::hook_handlers;
 
 pub mod analytics;
+mod app_hint;
 mod cmd_help;
 mod cockpit_hint;
+mod decisions_suggest;
 mod evidence;
 pub(crate) mod evidence_cost;
+mod evidence_landing;
 pub(crate) mod evidence_realworld;
 pub(crate) mod evidence_report;
 pub(crate) mod evidence_workflow;
@@ -18,6 +22,8 @@ mod mcp_instances;
 mod network;
 mod server;
 mod setup_cmd;
+#[cfg(unix)]
+mod stderr_pump;
 pub(crate) mod suggest;
 pub mod verify;
 
@@ -49,8 +55,11 @@ pub fn run() {
     // The MCP server refreshes stale shell-hook files on start (#1959); the
     // hook generator lives in the CLI, so it is handed to the engine here.
     lean_ctx::shell_hook::register_installed_hook_refresh(super::refresh_installed_shell_hooks);
+    // The shell-allowlist policy lives above the Engine; the Engine's exec
+    // gate refuses every command until it is registered (fail closed).
+    lean_ctx_shell_policy::install();
     lean_ctx_proxy::register_shapers();
-    lean_ctx_hive::register_hooks();
+    lean_ctx_cloud::register_hooks();
     // Manifests, overhead, discovery cards and docs read the tool catalog
     // from the engine; the tools themselves live in the server layer.
     lean_ctx_server::server::registry::register_tool_catalog();
@@ -85,7 +94,11 @@ pub fn run() {
 
     let enters_mcp = args.len() == 1 || args.get(1).is_some_and(|a| a == "mcp");
     if !enters_mcp {
-        lean_ctx::core::logging::init_logging();
+        if is_server_mode(&args) {
+            lean_ctx_ext::core::logging::init_logging();
+        } else {
+            lean_ctx_ext::core::logging::init_cli_logging();
+        }
     }
     // `<command> --help` only prints usage (#1906): no notice and no counter,
     // so asking for help never creates telemetry state on disk.
@@ -117,6 +130,72 @@ pub fn run() {
             eprintln!("{notice}");
             std::process::exit(2);
         }
+        // Local Read documents of the context / status verbs (`session
+        // context --json`, `update status --json`, …); the text forms stay
+        // with their commands below.
+        if super::local_read::context_part::try_run(&args[1], &rest) {
+            return;
+        }
+        if super::local_read::task_receipt::try_run(&args[1], &rest) {
+            return;
+        }
+        // The team chat for LeanCTX Code (`cloud chat <verb> --json`).
+        if super::local_read::chat_part::try_run(&args[1], &rest) {
+            return;
+        }
+        if super::local_read::lease_part::try_run(&args[1], &rest) {
+            return;
+        }
+        if super::local_read::decisions_part::try_run(&args[1], &rest) {
+            return;
+        }
+        if super::local_read::members_part::try_run(&args[1], &rest) {
+            return;
+        }
+        // A top-up of credit (`cloud billing topup [--json]`), before
+        // the other billing verbs, which need `--json`.
+        if super::local_read::billing_topup::try_run(&args[1], &rest) {
+            return;
+        }
+        // The team's Stripe links for LeanCTX Code (`cloud billing <verb> --json`).
+        if super::local_read::billing_part::try_run(&args[1], &rest) {
+            return;
+        }
+        // The hotspot report and refactor plan (`hotspots --json`, §39).
+        if super::local_read::hotspots_part::try_run(&args[1], &rest) {
+            return;
+        }
+        // The Cloud model catalog for LeanCTX Code (`cloud models catalog --json`,
+        // `models --json`).
+        if super::local_read::cloud_models::try_run(&args[1], &rest) {
+            return;
+        }
+        if super::local_read::team_stop_part::try_run(&args[1], &rest) {
+            return;
+        }
+        // The plan versions applied here (`cloud plan updates --json`).
+        if super::local_read::plan_part::try_run(&args[1], &rest) {
+            return;
+        }
+
+        // `decisions suggest|confirm` are routed before the match: the rest
+        // of `decisions` is the D1 command and keeps its own arm.
+        if args[1] == "decisions"
+            && matches!(
+                rest.first().map(String::as_str),
+                Some("suggest" | "confirm")
+            )
+        {
+            let code = if rest[0] == "confirm" {
+                decisions_suggest::run_confirm(&rest[1..])
+            } else {
+                decisions_suggest::run(&rest[1..])
+            };
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return;
+        }
 
         match args[1].as_str() {
             "-c" | "exec" => handle_exec(&args, &rest),
@@ -126,6 +205,10 @@ pub fn run() {
                 return;
             }
             "gain" => {
+                // Local Read v1 rollups: one JSON document, no hint or footer.
+                if super::local_read::usage::try_run("gain", &rest) {
+                    return;
+                }
                 // On a terminal the Cockpit shows these views; the text
                 // report stays for scripts, agents and `--terminal`.
                 if let cockpit_hint::Handled::Text(hint) =
@@ -137,6 +220,9 @@ pub fn run() {
                 return;
             }
             "spend" => {
+                if super::local_read::usage::try_run("spend", &rest) {
+                    return;
+                }
                 cmd_spend(&rest);
                 cockpit_hint::print_footer("spend", &rest);
                 return;
@@ -176,7 +262,7 @@ pub fn run() {
                 return;
             }
             "roi" => {
-                // Local ROI is individual + free; team views live in LeanCTX | Hive.
+                // Local ROI is individual + free; team views live in LeanCTX | Cloud.
                 super::cmd_roi(&rest);
                 cockpit_hint::print_footer("report", &rest);
                 return;
@@ -292,6 +378,10 @@ pub fn run() {
                 core::updater::enable_gpu(&rest, &crate::setup::UpdateRefresh);
                 return;
             }
+            "decisions" => {
+                crate::cli::decisions_cmd::cmd_decisions(&rest);
+                return;
+            }
             "rules" => {
                 crate::cli::rules_cmd::cmd_rules(&rest);
                 return;
@@ -330,6 +420,10 @@ pub fn run() {
                 crate::cli::gateway_cmd::cmd_gateway(&rest);
                 return;
             }
+            "computer" => {
+                crate::cli::computer_cmd::cmd_computer(&rest);
+                return;
+            }
             "snapshot" => {
                 crate::cli::cmd_snapshot(&rest);
                 return;
@@ -358,6 +452,9 @@ pub fn run() {
             }
             "audit" => {
                 match rest.first().map(String::as_str) {
+                    Some("verify") if super::local_read::wants_json(&rest) => {
+                        super::local_read::kinds::run("audit.verify", &rest);
+                    }
                     Some("evidence") => crate::cli::audit_report::cmd_evidence(&rest[1..]),
                     Some("determinism") => crate::cli::audit_report::cmd_determinism(&rest[1..]),
                     _ => println!("{}", crate::cli::audit_report::generate_report()),
@@ -365,7 +462,23 @@ pub fn run() {
                 return;
             }
             "agent" => {
+                if rest.first().map(String::as_str) == Some("diaries") {
+                    super::local_read::engine_files::run_diaries(&rest[1..]);
+                    return;
+                }
                 crate::cli::cmd_agent(&rest);
+                return;
+            }
+            "archive" => {
+                super::local_read::engine_files::run_archive(&rest);
+                return;
+            }
+            "client" => {
+                crate::cli::cmd_client(&rest);
+                return;
+            }
+            "agents" => {
+                crate::cli::local_read::agents::cmd(&rest);
                 return;
             }
             "instructions" => {
@@ -512,6 +625,10 @@ pub fn run() {
                 super::cmd_filter(&rest);
                 return;
             }
+            "hotspots" => {
+                super::local_read::hotspots_part::run(&rest);
+                return;
+            }
             "heatmap" => {
                 heatmap::cmd_heatmap(&rest);
                 cockpit_hint::print_footer("context?detail=heatmap", &rest);
@@ -559,6 +676,30 @@ pub fn run() {
             }
             "knowledge" => {
                 super::cmd_knowledge(&rest);
+                return;
+            }
+            "activity" => {
+                super::local_read::activity::run(&rest);
+                return;
+            }
+            "bus" => {
+                super::local_read::bus::run_bus(&rest);
+                return;
+            }
+            "presence" => {
+                super::local_read::bus_presence::run(&rest);
+                return;
+            }
+            "capabilities" => {
+                super::local_read::capabilities::run(&rest);
+                return;
+            }
+            "tasks" => {
+                super::cmd_tasks(&rest);
+                return;
+            }
+            "docs" => {
+                crate::cli::docs_cmd::run(&rest);
                 return;
             }
             "kit" | "kits" => {
@@ -776,7 +917,7 @@ pub fn run() {
             }
             "doctor" => {
                 let code = doctor::run_cli(&rest);
-                cockpit_hint::print_footer("diagnosis", &rest);
+                app_hint::after_doctor(&rest);
                 if code != 0 {
                     std::process::exit(code);
                 }
@@ -817,6 +958,9 @@ pub fn run() {
             "hook" => {
                 hook_handlers::mark_hook_environment();
                 let action = rest.first().map_or("help", std::string::String::as_str);
+                // A session's hook profile (`LEAN_CTX_HOOK_PROFILE=governor`):
+                // the standard actions run as the governor's.
+                let action = hook_handlers::profile::effective_action(action);
                 // Security admission precedes compression bypasses, runtime-env
                 // capture, and the legacy fail-open watchdogs.
                 if hook_handlers::handle_protected_gate(action) {
@@ -839,7 +983,7 @@ pub fn run() {
                     }
                     // Gating hooks self-bound and fail open inside their handlers.
                     "rewrite" | "redirect" | "deny" | "vibe-pre-tool" | "rewrite-enforce"
-                    | "codex-enforce" => {}
+                    | "codex-enforce" | "kiro-enforce" | "cline-enforce" | "rights" => {}
                     // The governor self-bounds at 1.5 s and fails open; the
                     // watchdog only guards a wedged receipt write afterwards.
                     "govern" => {
@@ -851,6 +995,7 @@ pub fn run() {
                     "rewrite" => hook_handlers::handle_rewrite(),
                     "redirect" => hook_handlers::handle_redirect(),
                     "deny" => hook_handlers::handle_deny(),
+                    "write-guard" => hook_handlers::handle_write_guard(),
                     "read-dedup" => hook_handlers::handle_read_dedup(),
                     "govern" => hook_handlers::handle_govern(),
                     "rewrite-enforce" => hook_handlers::handle_rewrite_enforce(),
@@ -886,12 +1031,15 @@ pub fn run() {
                     "copilot" => hook_handlers::handle_copilot(),
                     "codex-pretooluse" => hook_handlers::handle_codex_pretooluse(),
                     "codex-enforce" => hook_handlers::handle_codex_enforce(),
+                    "kiro-enforce" => hook_handlers::handle_kiro_enforce(),
+                    "cline-enforce" => hook_handlers::handle_cline_enforce(),
                     "codex-session-start" => hook_handlers::handle_codex_session_start(),
                     "rewrite-inline" => hook_handlers::handle_rewrite_inline(),
                     "vibe-pre-tool" => hook_handlers::handle_vibe_pre_tool(),
+                    "rights" => hook_handlers::handle_rights(),
                     _ => {
                         eprintln!(
-                            "Usage: lean-ctx hook <rewrite|redirect|deny|read-dedup|govern|rewrite-enforce|observe|post-commit|copilot|codex-pretooluse|codex-enforce|codex-session-start|rewrite-inline|vibe-pre-tool>"
+                            "Usage: lean-ctx hook <rewrite|redirect|deny|write-guard|rights|read-dedup|govern|rewrite-enforce|observe|post-commit|copilot|codex-pretooluse|codex-enforce|kiro-enforce|cline-enforce|codex-session-start|rewrite-inline|vibe-pre-tool>"
                         );
                         eprintln!(
                             "  Internal commands used by agent hooks (Claude, Cursor, Copilot, etc.)"
@@ -902,7 +1050,16 @@ pub fn run() {
                 return;
             }
             "report-issue" | "report" => {
-                report::run(&rest);
+                // `report sign|verify --json`: the signed savings report (hc23).
+                // Routed inside this arm (not a guarded arm of its own) so the
+                // `--help` classification in `cmd_help` keeps one entry per arm.
+                if args[1] == "report"
+                    && matches!(rest.first().map(String::as_str), Some("sign" | "verify"))
+                {
+                    crate::cli::local_read::report_sign::run(&rest);
+                } else {
+                    report::run(&rest);
+                }
                 return;
             }
             "uninstall" => {
@@ -914,7 +1071,9 @@ pub fn run() {
                 }
                 match uninstall::parse_args(&rest) {
                     Ok((dry_run, keep_config, keep_binary)) => {
-                        uninstall::run(dry_run, keep_config, keep_binary);
+                        if !uninstall::run(dry_run, keep_config, keep_binary) {
+                            std::process::exit(1);
+                        }
                     }
                     Err(e) => {
                         eprintln!("{e}");
@@ -940,8 +1099,16 @@ pub fn run() {
                 super::telemetry_cmd::cmd_telemetry(&rest);
                 return;
             }
-            "hive" => {
-                super::hive_cmd::cmd_hive(&rest);
+            "cloud" => {
+                super::cloud_cmd::cmd_cloud(&rest);
+                return;
+            }
+            "run" => {
+                super::run_cmd::cmd_run(&rest);
+                return;
+            }
+            "models" => {
+                super::models_cmd::cmd_models(&rest);
                 return;
             }
             "upgrade" => {
@@ -949,7 +1116,11 @@ pub fn run() {
                 return;
             }
             "--version" | "-V" => {
-                println!("{}", core::integrity::origin_line());
+                if super::local_read::wants_json(&rest) {
+                    println!("{}", core::integrity::version_json());
+                } else {
+                    println!("{}", core::integrity::origin_line());
+                }
                 return;
             }
             "help" => {
@@ -1091,7 +1262,7 @@ fn extract_and_apply_env_prefix(cmd: &str) -> String {
                     // Only the run-control keys: the shell security mode, the
                     // allowlist or the config directory set here would loosen
                     // the gate this very process applies next.
-                    if lean_ctx::core::shell_allowlist::LEAN_CTX_RUN_CONTROL_ENV.contains(&key) {
+                    if lean_ctx_shell_policy::LEAN_CTX_RUN_CONTROL_ENV.contains(&key) {
                         // SAFETY: runs before tokio runtime spawns threads.
                         unsafe { std::env::set_var(key, value) };
                     }
@@ -1290,13 +1461,24 @@ fn passthrough(command: &str) -> ! {
     if let Some(code) = shell::exec::allowlist_gate(command) {
         std::process::exit(code);
     }
+    let status = passthrough_command(command)
+        .status()
+        .map_or(127, shell::exit_status::exit_code);
+    std::process::exit(status);
+}
+
+/// The shell child a passthrough runs `command` in, with the same
+/// environment cleanup as every other command lean-ctx runs: no startup file
+/// (`BASH_ENV`, `ENV`) and none of the variables tools read extra options
+/// or startup commands from.
+fn passthrough_command(command: &str) -> std::process::Command {
     let (shell, flag) = shell::shell_and_flag();
     let mut cmd = std::process::Command::new(&shell);
     cmd.arg(&flag).arg(command);
     shell::reentry::mark_child(&mut cmd);
     shell::platform::apply_utf8_locale(&mut cmd);
-    let status = cmd.status().map_or(127, shell::exit_status::exit_code);
-    std::process::exit(status);
+    shell::platform::apply_profile_free_env(&mut cmd);
+    cmd
 }
 
 pub(super) fn run_async<F: std::future::Future>(future: F) -> F::Output {

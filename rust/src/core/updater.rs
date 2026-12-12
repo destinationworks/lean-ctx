@@ -135,6 +135,10 @@ fn print_help(mode: UpdateMode) {
     println!("  --schedule status      show the update schedule");
     println!("  --schedule off|disable disable automatic updates");
     println!("  -h, --help             show this help");
+    println!();
+    println!("  The schedule (LaunchAgent, systemd timer, crontab, scheduled task) and the");
+    println!("  managed proxy restart belong to the default install; with LEAN_CTX_DATA_DIR,");
+    println!("  another directory override or another HOME they are left alone.");
 }
 
 fn run_with_mode(args: &[String], mode: UpdateMode, setup: &dyn SetupRefresh) {
@@ -736,6 +740,37 @@ fn validate_receipt_paths(
 fn load_update_receipt() -> Result<Option<UpdateReceipt>, String> {
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     load_update_receipt_for(&current)
+}
+
+/// What the retained update receipt says, for status readers: versions only
+/// (no paths, digests or error text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiptStatus {
+    /// No receipt is retained (never updated through `lean-ctx update`).
+    Missing,
+    /// A valid receipt: the active version and the one kept for a roll back.
+    Valid { active: String, previous: String },
+    /// A receipt exists but did not validate.
+    Invalid,
+}
+
+/// The [`ReceiptStatus`] of this binary's update receipt.
+#[must_use]
+pub fn receipt_status() -> ReceiptStatus {
+    match load_update_receipt() {
+        Ok(None) => ReceiptStatus::Missing,
+        Ok(Some(receipt)) => ReceiptStatus::Valid {
+            active: receipt.active.version,
+            previous: receipt.previous.version,
+        },
+        Err(_) => ReceiptStatus::Invalid,
+    }
+}
+
+/// The version of this binary.
+#[must_use]
+pub fn current_version() -> &'static str {
+    CURRENT_VERSION
 }
 
 fn load_update_receipt_for(current_exe: &Path) -> Result<Option<UpdateReceipt>, String> {

@@ -25,6 +25,7 @@ use lean_ctx::core::policy::content::{
 use serde_json::Value;
 
 mod gateway;
+mod origin;
 
 /// The release point for both channels of a tool call. Under an active pack
 /// the dispatcher replaces every error with a fixed text; without one the
@@ -36,6 +37,11 @@ pub fn release_outcome(
     outcome
         .map(|result| release_result(tool, result))
         .map_err(gateway::release_error)
+}
+
+/// The error channel of the release point.
+pub fn release_error(error: rmcp::ErrorData) -> rmcp::ErrorData {
+    gateway::release_error(error)
 }
 
 pub fn release_result(tool: &str, result: CallToolResult) -> CallToolResult {
@@ -132,7 +138,7 @@ struct Inspection<'a> {
 }
 
 impl Inspection<'_> {
-    fn metadata(&mut self, meta: &rmcp::model::Meta) -> bool {
+    fn metadata(&mut self, meta: &rmcp::model::MetaObject) -> bool {
         meta.0
             .iter()
             .all(|(key, value)| self.text(key) && self.value(value, 0))
@@ -300,7 +306,7 @@ mod tests {
             let mut result = CallToolResult::success(vec![ContentBlock::text("safe")]);
             let extra = serde_json::json!({"nested": [{"record": "line one\nCUS-1234"}]});
             if metadata {
-                let mut meta = rmcp::model::Meta::new();
+                let mut meta = rmcp::model::MetaObject::new();
                 meta.0.insert("fixture".into(), extra);
                 result.meta = Some(meta);
             } else {
@@ -320,7 +326,7 @@ mod tests {
     #[test]
     fn text_block_metadata_cannot_bypass_release_inspection() {
         let _policy = mask();
-        let mut meta = rmcp::model::Meta::new();
+        let mut meta = rmcp::model::MetaObject::new();
         meta.0
             .insert("customer".into(), serde_json::json!("CUS-1234"));
         let block = ContentBlock::Text(rmcp::model::TextContent::new("safe").with_meta(meta));

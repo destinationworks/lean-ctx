@@ -21,11 +21,6 @@ pub(super) fn is_tool_detected(target: &RulesTarget, home: &std::path::Path) -> 
             crate::core::editor_registry::codebuddy_mcp_json_path(home).exists()
                 || state_dir.exists()
         }
-        "Codex CLI" => {
-            let codex_dir =
-                crate::core::home::resolve_codex_dir().unwrap_or_else(|| home.join(".codex"));
-            codex_dir.exists() || command_exists("codex")
-        }
         "Grok" => home.join(".grok").exists() || command_exists("grok"),
         // #1402: CodeWhale has no rules target (see `targets.rs`) — detection
         // is kept here so `doctor` and the setup summary can report it.
@@ -50,7 +45,11 @@ pub(super) fn is_tool_detected(target: &RulesTarget, home: &std::path::Path) -> 
         "Amazon Q Developer" => home.join(".aws/amazonq").exists(),
         "JetBrains IDEs" => detect_jetbrains_installed(home),
         "Antigravity" => home.join(".gemini/antigravity").exists(),
-        "Pi Coding Agent" => home.join(".pi").exists() || command_exists("pi"),
+        "Pi Coding Agent" => {
+            home.join(".pi").exists()
+                || crate::core::editor_registry::pi_agent_dir(home).exists()
+                || command_exists("pi")
+        }
         "Oh My Pi" => {
             crate::core::editor_registry::omp_agent_dir(home).exists() || command_exists("omp")
         }
@@ -71,19 +70,7 @@ pub(super) fn is_tool_detected(target: &RulesTarget, home: &std::path::Path) -> 
 }
 
 pub(super) fn command_exists(name: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("where")
-        .arg(name)
-        .output()
-        .is_ok_and(|o| o.status.success());
-
-    #[cfg(not(target_os = "windows"))]
-    let result = std::process::Command::new("which")
-        .arg(name)
-        .output()
-        .is_ok_and(|o| o.status.success());
-
-    result
+    crate::core::pathutil::find_on_path(name).is_some()
 }
 
 fn detect_vscode_installed(_home: &std::path::Path) -> bool {

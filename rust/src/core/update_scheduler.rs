@@ -37,12 +37,26 @@ impl std::fmt::Display for ScheduleInfo {
     }
 }
 
+/// Install the auto-update schedule. Refused for another instance (directory
+/// override, sandbox HOME): the LaunchAgent label, the systemd timer and the
+/// per-user crontab all belong to the default install, and `crontab` ignores
+/// HOME entirely (6 Nov 2026, see
+/// [`crate::daemon_autostart::controls_user_services`]).
 pub fn install_schedule(interval_hours: u64) -> Result<ScheduleInfo, String> {
+    if !crate::daemon_autostart::controls_user_services() {
+        return Err(crate::daemon_autostart::not_this_instance_message().to_string());
+    }
     let _ = interval_hours;
     Err("Auto-update scheduling is disabled in destinationworks air-gapped build".to_string())
 }
 
+/// Remove the auto-update schedule. Refused for another instance, like
+/// [`install_schedule`]: otherwise `lean-ctx uninstall` with a sandbox HOME
+/// stripped the real user's `lean-ctx … update` crontab line.
 pub fn remove_schedule() -> Result<(), String> {
+    if !crate::daemon_autostart::controls_user_services() {
+        return Err(crate::daemon_autostart::not_this_instance_message().to_string());
+    }
     #[cfg(target_os = "macos")]
     return remove_macos_launchagent();
 
@@ -56,7 +70,18 @@ pub fn remove_schedule() -> Result<(), String> {
     Ok(())
 }
 
+/// The schedule's state. "disabled" for another instance, without querying
+/// `launchctl`, `systemctl`, `crontab` or `schtasks`: the schedule is not its own.
 pub fn schedule_status() -> ScheduleInfo {
+    if !crate::daemon_autostart::controls_user_services() {
+        return ScheduleInfo {
+            enabled: false,
+            mechanism: "not this instance".into(),
+            interval_hours: 0,
+            scheduler_path: None,
+            last_check: None,
+        };
+    }
     #[cfg(target_os = "macos")]
     return macos_status();
 
@@ -108,16 +133,17 @@ fn install_macos_launchagent(
     let stdout_log = log_dir.join("autoupdate-stdout.log");
     let stderr_log = log_dir.join("autoupdate-stderr.log");
 
-    // #356: wrap the launchd invocation in a deny-~/Documents seatbelt sandbox
-    // so the scheduled updater (a TCC-standalone process) can never trip the
-    // privacy prompt.
+    // rc2-2: the binary itself is ProgramArguments[0], so Login Items name
+    // LeanCTX, not sandbox-exec. The updater applies the #356 deny-~/Documents
+    // seatbelt to itself at start-up (`reexec_under_seatbelt_if_needed`).
     let program_args = crate::core::tcc_guard_sandbox::program_args_xml(
-        &crate::core::tcc_guard_sandbox::wrap_launchd_args(
+        &crate::core::tcc_guard_sandbox::launchd_program_args(
             &binary_str,
             &["update", "--quiet", "--scheduled"],
         ),
         "    ",
     );
+    let bundle_ids = crate::core::tcc_guard_sandbox::associated_bundle_ids_xml("  ");
 
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -130,7 +156,7 @@ fn install_macos_launchagent(
   <array>
 {program_args}
   </array>
-  <key>StartInterval</key>
+{bundle_ids}  <key>StartInterval</key>
   <integer>{interval_secs}</integer>
   <key>RunAtLoad</key>
   <false/>
@@ -475,7 +501,7 @@ fn read_last_check_time() -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&content).ok()?;
     let ts = v["checked_at"].as_u64()?;
-    let dt = chrono::DateTime::from_timestamp(ts as i64, 0)?;
+    let dt = lean_ctx_time::UtcDateTime::from_timestamp(ts as i64, 0)?;
     Some(dt.format("%Y-%m-%d %H:%M UTC").to_string())
 }
 

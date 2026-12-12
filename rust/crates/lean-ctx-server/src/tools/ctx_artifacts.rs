@@ -70,7 +70,7 @@ fn list(project_root: &Path, format: Option<&str>) -> String {
 
 fn status(project_root: &Path, format: Option<&str>) -> String {
     let resolved = lean_ctx::core::artifacts::load_resolved(project_root);
-    let index_file = lean_ctx::core::artifact_index::index_file_path(project_root);
+    let index_file = lean_ctx_ext::core::artifact_index::index_file_path(project_root);
     let index_exists = index_file.exists();
 
     let missing = resolved.artifacts.iter().filter(|a| !a.exists).count();
@@ -111,8 +111,8 @@ fn status(project_root: &Path, format: Option<&str>) -> String {
 }
 
 fn reindex(project_root: &Path, format: Option<&str>) -> String {
-    let (idx, warnings) = lean_ctx::core::artifact_index::rebuild_from_scratch(project_root);
-    let index_file = lean_ctx::core::artifact_index::index_file_path(project_root);
+    let (idx, warnings) = lean_ctx_ext::core::artifact_index::rebuild_from_scratch(project_root);
+    let index_file = lean_ctx_ext::core::artifact_index::index_file_path(project_root);
     let res = serde_json::json!({
         "project_root": project_root.to_string_lossy().to_string(),
         "index_file": index_file.to_string_lossy().to_string(),
@@ -158,7 +158,7 @@ fn search(
         return "query is required for action=search".to_string();
     };
     let k = top_k.unwrap_or(10).clamp(1, 50);
-    let (idx, mut warnings) = lean_ctx::core::artifact_index::load_or_build(project_root);
+    let (idx, mut warnings) = lean_ctx_ext::core::artifact_index::load_or_build(project_root);
     let results = idx.search(q, k);
     if idx.doc_count == 0 {
         warnings.push("artifact index is empty (no indexed chunks)".to_string());
@@ -229,6 +229,21 @@ fn remove(project_root: &Path, name: Option<&str>, format: Option<&str>) -> Stri
         }
     };
 
+    // The registry is a file in the working tree, which a cloned repository
+    // populates: a symlinked registry must neither be read nor rewritten
+    // through the link (GHSA-mq5c-rjv9-2fc3). The rewrite goes through the
+    // confined write and keeps the file's permission bits.
+    let mode = match std::fs::symlink_metadata(&lean_path) {
+        Ok(meta) if meta.is_file() => registry_mode(&meta),
+        Ok(_) => {
+            return format!(
+                "refusing to edit {}: not a regular file (symlink?)",
+                lean_path.display()
+            );
+        }
+        Err(e) => return format!("failed to read registry: {e}"),
+    };
+
     let content = match std::fs::read_to_string(&lean_path) {
         Ok(s) => s,
         Err(e) => return format!("failed to read registry: {e}"),
@@ -286,7 +301,13 @@ fn remove(project_root: &Path, name: Option<&str>, format: Option<&str>) -> Stri
     }
     .unwrap_or_else(|e| format!("{{\"error\":\"serialization failed: {e}\"}}"));
 
-    if let Err(e) = std::fs::write(&lean_path, new_json) {
+    let registry_name = lean_path.file_name().map(Path::new).unwrap_or(&lean_path);
+    if let Err(e) = lean_ctx::core::pathjail_write::write_below(
+        project_root,
+        registry_name,
+        new_json.as_bytes(),
+        mode,
+    ) {
         return format!("failed to write registry: {e}");
     }
 
@@ -307,5 +328,54 @@ fn remove(project_root: &Path, name: Option<&str>, format: Option<&str>) -> Stri
         }
         _ => serde_json::to_string_pretty(&res)
             .unwrap_or_else(|e| format!("{{\"error\":\"serialization failed: {e}\"}}")),
+    }
+}
+
+#[cfg(unix)]
+fn registry_mode(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn registry_mode(_meta: &std::fs::Metadata) -> u32 {
+    0o644
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const REGISTRY: &str = r#"[{"name":"a","path":"a.md","description":"A"},{"name":"b","path":"b.md","description":"B"}]"#;
+
+    /// A cloned repository ships the registry as a link to a JSON file
+    /// outside it: `remove` neither reads nor rewrites that file.
+    #[test]
+    fn remove_refuses_a_symlinked_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        let outside = tmp.path().join("outside.json");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&outside, REGISTRY).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".lean-ctx-artifacts.json")).unwrap();
+
+        let out = remove(&root, Some("a"), None);
+        assert!(out.starts_with("refusing"), "{out}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), REGISTRY);
+    }
+
+    #[test]
+    fn remove_rewrites_a_plain_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".lean-ctx-artifacts.json");
+        std::fs::write(&file, REGISTRY).unwrap();
+
+        let out = remove(tmp.path(), Some("a"), None);
+        assert!(out.contains("\"removed\": 1"), "{out}");
+        let left = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !left.contains("\"a.md\"") && left.contains("\"b.md\""),
+            "{left}"
+        );
     }
 }

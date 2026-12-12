@@ -27,8 +27,9 @@ pub use import_export::{ImportMerge, ImportResult, SimpleFactEntry, parse_import
 pub use persist::is_machine_derived;
 pub use persist::knowledge_dir_of;
 pub use query::KnowledgeQuery;
+pub use ranking::fact_version_id_v1;
 pub use ranking::sort_fact_for_output;
-pub use ranking::{SimilarFact, find_cross_key_similar};
+pub use ranking::{SimilarFact, find_cross_key_similar, string_similarity};
 pub use snapshot::KnowledgeSnapshot;
 pub use types::*;
 
@@ -37,7 +38,7 @@ mod tests {
     use super::*;
     use crate::core::memory_boundary::FactPrivacy;
     use crate::core::memory_policy::MemoryPolicy;
-    use chrono::Utc;
+    use lean_ctx_time::UtcDateTime;
 
     fn default_policy() -> MemoryPolicy {
         MemoryPolicy::default()
@@ -227,6 +228,33 @@ mod tests {
         assert_eq!(results[0].key, "rate-limit");
     }
 
+    /// E2E pt8: an explicit query is split like the index, so hyphenated and
+    /// upper-case words recall their facts on every recall path.
+    #[test]
+    fn recall_splits_hyphenated_upper_case_queries_like_the_index() {
+        let policy = default_policy();
+        let k_root = tempfile::tempdir().unwrap();
+        let mut k = ProjectKnowledge::new(k_root.path().to_str().unwrap());
+        k.remember(
+            "decision",
+            "local-read-docs",
+            "Local-Read docs answer unavailable on a broken vault map",
+            "s1",
+            0.8,
+            &policy,
+        );
+        for query in ["Local-Read", "LOCAL-READ unavailable", "local_read/Docs"] {
+            assert_eq!(k.recall(query).len(), 1, "{query}");
+            assert_eq!(
+                k.recall_at_time(query, UtcDateTime::now()).len(),
+                1,
+                "{query}"
+            );
+            assert_eq!(k.recall_for_output(query, 5).0.len(), 1, "{query}");
+        }
+        assert!(k.recall("-- / .").is_empty());
+    }
+
     #[test]
     fn recall_for_task_matches_content_words_only() {
         let policy = default_policy();
@@ -320,6 +348,10 @@ mod tests {
         // #802 keeps the observation tier *balanced*: an exact key hit (+1.0) still
         // outranks a synthesized summary (+0.4), so a stale summary can never bury a
         // precisely-queried raw fact. This is the guarantee the reference docs make.
+        // `remember` admits each fact through the process-global gateway config and
+        // data dirs; without the env lock a parallel test switching them made the
+        // admission withhold "jwt" and this ranking assert on the wrong fact (#53).
+        let _iso = crate::core::data_dir::isolated_data_dir();
         let policy = default_policy();
         let k_root = tempfile::tempdir().unwrap();
         let mut k = ProjectKnowledge::new(k_root.path().to_str().unwrap());
@@ -470,8 +502,13 @@ mod tests {
         let loaded = ProjectKnowledge::load(root).expect("load");
         assert!(loaded.recall("needle").iter().any(|f| f.key == "needle"));
         let elapsed = started.elapsed();
+        // The wall-clock half is opt-in (`LEAN_CTX_PERF_GATE=1`, CI's quiet,
+        // serialized perf step): on a loaded runner the same remember + recall
+        // took 35.8 s (mr-quick job 21704) without any regression. The
+        // functional assertions above run always.
         assert!(
-            elapsed < std::time::Duration::from_secs(30),
+            std::env::var("LEAN_CTX_PERF_GATE").as_deref() != Ok("1")
+                || elapsed < std::time::Duration::from_secs(30),
             "remember + recall took {elapsed:?}"
         );
     }
@@ -619,7 +656,7 @@ mod tests {
         k.remember("arch", "db", "PostgreSQL", "s1", 0.95, &policy);
         k.facts[0].confirmation_count = 3;
 
-        let before_change = Utc::now();
+        let before_change = UtcDateTime::now();
         std::thread::sleep(std::time::Duration::from_millis(10));
 
         k.remember("arch", "db", "MySQL", "s2", 0.9, &policy);
@@ -628,7 +665,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].value, "PostgreSQL");
 
-        let results_now = k.recall_at_time("db", Utc::now());
+        let results_now = k.recall_at_time("db", UtcDateTime::now());
         assert_eq!(results_now.len(), 1);
         assert_eq!(results_now[0].value, "MySQL");
     }
@@ -747,11 +784,11 @@ mod tests {
             value: "MySQL".into(),
             source_session: "import".into(),
             confidence: 0.8,
-            created_at: Utc::now(),
-            last_confirmed: Utc::now(),
+            created_at: UtcDateTime::now(),
+            last_confirmed: UtcDateTime::now(),
             retrieval_count: 0,
             last_retrieved: None,
-            valid_from: Some(Utc::now()),
+            valid_from: Some(UtcDateTime::now()),
             valid_until: None,
             supersedes: None,
             confirmation_count: 1,
@@ -791,11 +828,11 @@ mod tests {
             value: "MySQL".into(),
             source_session: "import".into(),
             confidence: 0.8,
-            created_at: Utc::now(),
-            last_confirmed: Utc::now(),
+            created_at: UtcDateTime::now(),
+            last_confirmed: UtcDateTime::now(),
             retrieval_count: 0,
             last_retrieved: None,
-            valid_from: Some(Utc::now()),
+            valid_from: Some(UtcDateTime::now()),
             valid_until: None,
             supersedes: None,
             confirmation_count: 1,
@@ -836,11 +873,11 @@ mod tests {
             value: "JWT".into(),
             source_session: "import".into(),
             confidence: 0.9,
-            created_at: Utc::now(),
-            last_confirmed: Utc::now(),
+            created_at: UtcDateTime::now(),
+            last_confirmed: UtcDateTime::now(),
             retrieval_count: 0,
             last_retrieved: None,
-            valid_from: Some(Utc::now()),
+            valid_from: Some(UtcDateTime::now()),
             valid_until: None,
             supersedes: None,
             confirmation_count: 1,
@@ -1056,7 +1093,7 @@ mod tests {
             key_a: "architecture/auth".into(),
             key_b: "decision/session-model".into(),
             verdict: "compatible".into(),
-            judged_at: Utc::now(),
+            judged_at: UtcDateTime::now(),
         });
 
         let similar = find_cross_key_similar(
@@ -1111,13 +1148,13 @@ mod tests {
             .iter_mut()
             .find(|f| f.category == "decision" && f.key == "session" && f.is_current())
         {
-            tf.valid_until = Some(Utc::now());
+            tf.valid_until = Some(UtcDateTime::now());
         }
         k.judged_pairs.push(JudgedPair {
             key_a: "architecture/auth".into(),
             key_b: "decision/session".into(),
             verdict: "supersedes".into(),
-            judged_at: Utc::now(),
+            judged_at: UtcDateTime::now(),
         });
 
         let cur: Vec<_> = k.facts.iter().filter(|f| f.is_current()).collect();

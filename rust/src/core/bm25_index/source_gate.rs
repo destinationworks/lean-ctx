@@ -140,7 +140,9 @@ impl SourceGate {
     /// A gate that captures the gateway rules as they are configured now
     /// (`carrier::gateway_snapshot`, unobserved) and decides everything
     /// under them.
-    pub(crate) fn new(root: &Path, tool: &'static str) -> Self {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn new(root: &Path, tool: &'static str) -> Self {
         Self::with_admission(
             root,
             tool,
@@ -203,7 +205,9 @@ impl SourceGate {
     /// from THIS gate's snapshot — the mode cannot differ from the rules the
     /// gate admits under —, the pack side from the project policy in scope
     /// (pinned for the whole search by [`pinned`]). Asked once per gate.
-    pub(crate) fn protected(&mut self) -> bool {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn protected(&mut self) -> bool {
         if let Some(protected) = self.protected {
             return protected;
         }
@@ -218,7 +222,9 @@ impl SourceGate {
 
     /// This gate for an index that has `origins` on record.
     #[must_use]
-    pub(crate) fn with_origins(mut self, origins: &Arc<ChunkOrigins>) -> Self {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn with_origins(mut self, origins: &Arc<ChunkOrigins>) -> Self {
         self.origins = Arc::clone(origins);
         self
     }
@@ -263,6 +269,7 @@ impl SourceGate {
                 None => admission::carrier::admit_carrier_text_under(
                     text,
                     Some(self.admission.admission_policy()),
+                    &admission::carrier::STORED,
                 )
                 .ok(),
             };
@@ -300,7 +307,9 @@ impl SourceGate {
     }
 
     /// The sources this gate decided are not admitted now.
-    pub(crate) fn refused_sources(&self) -> impl Iterator<Item = &str> {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn refused_sources(&self) -> impl Iterator<Item = &str> {
         self.sources
             .iter()
             .filter(|(_, admitted)| admitted.is_none())
@@ -309,12 +318,59 @@ impl SourceGate {
 
     /// Whether `text`, derived from `source` (a path relative to the root,
     /// or an external reference), may be served now.
-    pub(crate) fn serves(&mut self, source: &str, text: &str) -> bool {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn serves(&mut self, source: &str, text: &str) -> bool {
+        self.serves_with(source, text, None)
+    }
+
+    /// [`Self::serves`] for a decision that delivers nothing (the ranking
+    /// corpus, the dense backend's source filter): the origin ledger is left
+    /// alone, so only the chunks a result actually carries taint the session.
+    pub(crate) fn admits_unserved(&mut self, source: &str, text: &str) -> bool {
+        let admitted = self.decide(source, text);
+        if !admitted {
+            self.withheld += 1;
+        }
+        admitted
+    }
+
+    /// [`Self::serves`] for a chunk with its recorded origin. A served chunk
+    /// of an external source (`scheme://`) is noted in the call's origin
+    /// ledger with its origin, or as unknown when it has none (an index
+    /// written before origins were kept, pz21 §1.6): the release point then
+    /// fences it.
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn serves_with(
+        &mut self,
+        source: &str,
+        text: &str,
+        input_origin: Option<&crate::core::context_admission::origin::InputOrigin>,
+    ) -> bool {
         let served = self.decide(source, text);
-        if !served {
+        if served {
+            Self::note_served(source, input_origin);
+        } else {
             self.withheld += 1;
         }
         served
+    }
+
+    /// Note a served chunk of an external source (`scheme://`, or one with a
+    /// recorded origin) in the call's origin ledger.
+    pub(crate) fn note_served(
+        source: &str,
+        input_origin: Option<&crate::core::context_admission::origin::InputOrigin>,
+    ) {
+        if source.contains("://") || input_origin.is_some() {
+            crate::core::context_admission::capture::note_origin(
+                &crate::core::context_admission::stores::class_of_path(
+                    Path::new(source),
+                    input_origin,
+                ),
+            );
+        }
     }
 
     /// Entries this gate refused. A count only: no path, no text.
@@ -433,9 +489,11 @@ impl SourceGate {
         };
         let mut current = String::new();
         for chunk in &view.chunks {
-            let admitted = self
-                .admission
-                .admit(&chunk.content, Path::new(&chunk.file_path))?;
+            let admitted = self.admission.admit(
+                &chunk.content,
+                Path::new(&chunk.file_path),
+                chunk.input_origin.as_ref(),
+            )?;
             current.push_str(&normalised(&admitted));
             current.push('\n');
         }
@@ -469,15 +527,22 @@ fn normalised(text: &str) -> String {
 /// built in the running call from sources the reader returned then — every
 /// chunk is served.
 pub fn chunk_served(gate: &mut Option<SourceGate>, chunk: &CodeChunk) -> bool {
-    gate.as_mut()
-        .is_none_or(|gate| gate.serves(&chunk.file_path, &chunk.content))
+    gate.as_mut().is_none_or(|gate| {
+        gate.serves_with(
+            &chunk.file_path,
+            &chunk.content,
+            chunk.input_origin.as_ref(),
+        )
+    })
 }
 
 impl BM25Index {
     /// This index as its store hands it out for `root`: every search over it
     /// is gated ([`Self::source_gate`]).
     #[must_use]
-    pub(crate) fn rooted_at(mut self, root: &Path) -> Self {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn rooted_at(mut self, root: &Path) -> Self {
         self.source_root = Some(root.to_path_buf());
         self
     }
@@ -528,7 +593,9 @@ pub fn pinned<T>(root: Option<&Path>, search: impl FnOnce() -> T) -> Option<T> {
 /// a gate: a refused candidate must not cost a result slot, and the walk
 /// stays bounded. More refusals than the surplus mean fewer results.
 #[cfg(feature = "embeddings")]
-pub(crate) fn overfetch(top_k: usize) -> usize {
+// pub only for lean-ctx-engine-ext; not public API
+#[doc(hidden)]
+pub fn overfetch(top_k: usize) -> usize {
     top_k.saturating_add(top_k.clamp(16, MAX_SOURCES))
 }
 

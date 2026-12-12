@@ -489,7 +489,7 @@ fn resolve_entry_handles_windows_separators() {
         mode: "full".to_string(),
         original_tokens: 100,
         sent_tokens: 100,
-        timestamp: chrono::Utc::now().timestamp(),
+        timestamp: lean_ctx_time::UtcDateTime::now().timestamp(),
         id: None,
         kind: None,
         source_hash: None,
@@ -607,4 +607,25 @@ fn ledger_phi_and_order_are_unchanged_by_an_entropy_read() {
     let after = snapshot();
 
     assert_eq!(before, after, "an entropy read changed the ledger Phi");
+}
+
+/// The ledger lock ends with its guard, even while a duplicate of the
+/// descriptor (what a child forked by another thread holds until it execs)
+/// is still open; otherwise the next writer waits out its 2 s and skips.
+#[cfg(unix)]
+#[test]
+fn ledger_lock_ends_with_its_guard_not_with_the_last_descriptor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger = dir.path().join("context_ledger.json");
+    let guard = super::helpers::acquire_ledger_lock(&ledger).expect("first lock");
+    let inherited = guard.file().try_clone().expect("duplicate handle");
+    drop(guard);
+    // Without the explicit unlock the duplicate keeps the lock for good and
+    // this gives up after its 2 s retry window.
+    let again = super::helpers::acquire_ledger_lock(&ledger);
+    assert!(
+        again.is_some(),
+        "the lock must be free once the guard dropped"
+    );
+    drop(inherited);
 }

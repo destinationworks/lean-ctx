@@ -5,6 +5,19 @@ mod model;
 pub use format::*;
 pub use model::*;
 
+/// Every project's own store (`<data>/project-stats/<key>`) with its
+/// project key, sorted by key.
+pub fn project_stores() -> Vec<(String, StatsStore)> {
+    io::project_keys()
+        .into_iter()
+        .filter_map(|key| {
+            io::load_projects(std::iter::once(key.as_str()))
+                .pop()
+                .map(|store| (key, store))
+        })
+        .collect()
+}
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -100,7 +113,11 @@ pub fn flush() {
     let mut guard = STATS_BUFFER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Every accounting event is persisted when it is recorded, so the
+    // buffer usually holds nothing new: then there is nothing to merge, and
+    // the lock file and a rewrite of `stats.json` per tool call are saved.
     if let Some((ref mut store, ref mut baseline, ref mut last_flush)) = *guard
+        && store != baseline
         && let Some(merged) = io::merge_and_save(store, baseline)
     {
         *store = merged.clone();
@@ -279,7 +296,7 @@ fn apply_record(
     turn: u64,
 ) {
     // Tool-call accounting is durable per event, matching the savings ledger.
-    let now = chrono::Local::now();
+    let now = lean_ctx_time::LocalDateTime::now();
     let today = now.format("%Y-%m-%d").to_string();
     let timestamp = now.to_rfc3339();
 
@@ -378,7 +395,10 @@ pub fn reset_all() {
 }
 
 pub fn load_stats() -> GainSummary {
-    let store = load();
+    summary_of(&load())
+}
+
+fn summary_of(store: &StatsStore) -> GainSummary {
     let input_saved = store
         .total_input_tokens
         .saturating_sub(store.total_output_tokens);
@@ -386,6 +406,50 @@ pub fn load_stats() -> GainSummary {
         total_saved: input_saved,
         total_calls: store.total_commands,
     }
+}
+
+/// The one-line usage result, "N calls, X tokens saved". Shown by
+/// `lean-ctx status`, `lean-ctx doctor` and once on MCP server exit; never
+/// part of a tool output body (#498).
+pub fn calls_saved_line(summary: &GainSummary) -> String {
+    format!(
+        "{} calls, {} tokens saved",
+        summary.total_calls, summary.total_saved
+    )
+}
+
+/// [`calls_saved_line`] over every data dir holding stats, like `gain`.
+pub fn display_calls_saved_line() -> String {
+    calls_saved_line(&summary_of(&load_for_display()))
+}
+
+/// Marker in the data dir: the first-session result was printed.
+const FIRST_SESSION_MARKER: &str = "first-session-result.shown";
+
+/// The stderr line an exiting MCP server prints once per install, after the
+/// first session that recorded calls. `None` when it was printed before, when
+/// nothing was recorded yet, or on any I/O error (silently). The numbers use
+/// the same data-dir resolution as `status`, `doctor` and `gain`
+/// ([`load_for_display`]), so all four show the same result.
+pub fn first_session_exit_notice() -> Option<String> {
+    let dir = crate::core::data_dir::lean_ctx_data_dir().ok()?;
+    first_session_notice_in(&dir, &summary_of(&load_for_display()))
+}
+
+fn first_session_notice_in(dir: &std::path::Path, summary: &GainSummary) -> Option<String> {
+    if summary.total_calls == 0 {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    // `create_new`: one winner even when several servers exit at once.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(dir.join(FIRST_SESSION_MARKER)).ok()?;
+    Some(format!("lean-ctx: {}", calls_saved_line(summary)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -512,7 +576,7 @@ fn apply_cep_snapshot(
     let tokens_saved = tokens_original.saturating_sub(tokens_compressed);
 
     cep.scores.push(CepSessionSnapshot {
-        timestamp: chrono::Local::now().to_rfc3339(),
+        timestamp: lean_ctx_time::LocalDateTime::now().to_rfc3339(),
         score,
         cache_hit_rate,
         mode_diversity,
@@ -538,6 +602,68 @@ mod tests {
             total_output_tokens: output,
             ..Default::default()
         }
+    }
+
+    /// The first-session result prints once per install: not before any call
+    /// was recorded, then exactly once, with a private marker.
+    #[test]
+    fn first_session_notice_prints_once_after_the_first_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = summary_of(&make_store(0, 0, 0));
+        assert_eq!(first_session_notice_in(dir.path(), &none), None);
+        let some = summary_of(&make_store(12, 5000, 1200));
+        assert_eq!(
+            first_session_notice_in(dir.path(), &some).as_deref(),
+            Some("lean-ctx: 12 calls, 3800 tokens saved")
+        );
+        assert_eq!(first_session_notice_in(dir.path(), &some), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(FIRST_SESSION_MARKER))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "marker is private: {mode:o}");
+        }
+        let gone = dir.path().join("missing");
+        assert_eq!(
+            first_session_notice_in(&gone, &some),
+            None,
+            "errors stay silent"
+        );
+    }
+
+    /// Write amplification (Mac, 11.11.): `flush` runs after every tool call
+    /// and merged and rewrote `stats.json` although every event had already
+    /// been persisted when it was recorded. A flush with nothing new must
+    /// not write.
+    #[test]
+    fn a_flush_with_nothing_new_does_not_rewrite_stats() {
+        let dir = crate::core::data_dir::isolated_data_dir();
+        record("ctx_read", 100, 40);
+        let stats_path = dir.path().join("stats.json");
+        let identity = || {
+            let meta = std::fs::metadata(&stats_path).expect("stats.json written");
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                meta.ino()
+            };
+            #[cfg(not(unix))]
+            let ino = 0;
+            (ino, meta.modified().unwrap())
+        };
+        let first = identity();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        flush();
+        flush();
+        assert_eq!(
+            identity(),
+            first,
+            "a flush with nothing new rewrote stats.json"
+        );
+        assert_eq!(load().total_commands, io::load_from_disk().total_commands);
     }
 
     /// #706: a corrupt `stats.json` must never be silently replaced by an

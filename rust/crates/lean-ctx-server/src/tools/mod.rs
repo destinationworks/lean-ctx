@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod admitted_sources;
 pub mod autonomy;
+pub(crate) mod claims_gate;
 pub mod ctx_agent;
 pub mod ctx_architecture;
 pub mod ctx_artifacts;
@@ -27,6 +28,7 @@ pub mod ctx_glob;
 pub mod ctx_graph;
 pub mod ctx_graph_diagram;
 pub mod ctx_graph_diff;
+pub mod ctx_graph_landing;
 pub mod ctx_graph_primitives;
 pub mod ctx_handoff;
 pub mod ctx_heatmap;
@@ -71,6 +73,7 @@ pub(crate) mod graph_meta;
 pub mod knowledge_shared;
 pub(crate) mod output_format;
 pub mod registered;
+pub mod seamit_answer;
 pub use lean_ctx::core::search_hook;
 pub use lean_ctx::core::search_kernel;
 #[cfg(test)]
@@ -82,6 +85,8 @@ mod server_lifecycle;
 pub use server_lifecycle::shutdown_stage;
 mod server_metrics;
 mod server_paths;
+#[cfg(all(test, not(feature = "no-jail")))]
+pub(crate) use server_paths::ADOPTION_BARRIER;
 pub(crate) mod startup;
 
 pub use server::*;
@@ -354,7 +359,7 @@ mod resolve_path_tests {
         // absolute path into a real project must still correct the root — an
         // agent config dir is never a real jail boundary.
         let _iso = lean_ctx::core::data_dir::isolated_data_dir();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = lean_ctx::core::pathjail_autobind::adoption_fixture_tempdir();
         let agent = tmp.path().join(".copilot");
         let real = tmp.path().join("repo");
         std::fs::create_dir_all(&agent).unwrap();
@@ -383,6 +388,46 @@ mod resolve_path_tests {
             "agent-dir jail must auto-correct: {out}"
         );
 
+        let session = server.session.read().await;
+        assert_eq!(session.project_root.as_deref(), Some(real_root.as_str()));
+    }
+
+    /// Activation #3, lead decision 4: with `HOME=/` (containers, systemd
+    /// units) the hardened adoption has no home to judge against and fails
+    /// closed; the #580 re-root stays exactly as before, so the session is
+    /// never left worse off than without the adoption.
+    #[cfg(not(feature = "no-jail"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn resolve_path_still_reroots_from_agent_config_dir_when_home_is_root() {
+        let _iso = lean_ctx::core::data_dir::isolated_data_dir();
+        let _home = lean_ctx::test_env::VarGuard::set("HOME", "/");
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path().join(".copilot");
+        let real = tmp.path().join("repo");
+        std::fs::create_dir_all(&agent).unwrap();
+        let real_root = create_git_root(&real);
+        std::fs::write(real.join("a.txt"), "ok").unwrap();
+        assert!(!lean_ctx::core::pathjail_autobind::hardened_adoption_available());
+
+        let server = LeanCtxServer::new_with_startup(
+            None,
+            None,
+            SessionMode::Personal,
+            "default",
+            "default",
+        );
+        {
+            let mut session = server.session.write().await;
+            session.project_root = Some(agent.to_string_lossy().to_string());
+            session.shell_cwd = Some(agent.to_string_lossy().to_string());
+        }
+
+        let out = server
+            .resolve_path(&real.join("a.txt").to_string_lossy())
+            .await
+            .unwrap();
+        assert!(out.ends_with("/a.txt"), "{out}");
         let session = server.session.read().await;
         assert_eq!(session.project_root.as_deref(), Some(real_root.as_str()));
     }
@@ -511,6 +556,61 @@ mod resolve_path_tests {
         let session = server.session.read().await;
         assert_eq!(session.project_root.as_deref(), Some(real_root.as_str()));
         assert_eq!(session.shell_cwd.as_deref(), Some(real_root.as_str()));
+    }
+
+    #[cfg(not(feature = "no-jail"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_absolute_read_in_a_package_cache_keeps_relative_paths_in_the_project() {
+        // A PlatformIO framework file read by absolute path (its package
+        // carries markers of its own) must not move the session: `src/…`
+        // still names the project's file afterwards, not the package's.
+        let _iso = lean_ctx::core::data_dir::isolated_data_dir();
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("work").join("firmware");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src").join("config.h"), "#pragma once").unwrap();
+        let framework = tmp
+            .path()
+            .join(".platformio")
+            .join("packages")
+            .join("framework-arduinoespressif32");
+        let cores = framework.join("cores").join("esp32");
+        std::fs::create_dir_all(&cores).unwrap();
+        std::fs::write(framework.join("package.json"), "{}").unwrap();
+        create_git_root(&framework);
+        std::fs::write(cores.join("USBCDC.cpp"), "// usb").unwrap();
+        let project_root = canonicalize_path(&project);
+
+        let server = LeanCtxServer::new_with_startup(
+            None,
+            None,
+            SessionMode::Personal,
+            "default",
+            "default",
+        );
+        {
+            let mut session = server.session.write().await;
+            session.project_root = Some(project_root.clone());
+            session.shell_cwd = Some(project_root.clone());
+        }
+
+        let framework_file = server
+            .resolve_path(&cores.join("USBCDC.cpp").to_string_lossy())
+            .await
+            .unwrap();
+        assert!(framework_file.ends_with("/USBCDC.cpp"), "{framework_file}");
+        assert_eq!(
+            server.session.read().await.project_root.as_deref(),
+            Some(project_root.as_str()),
+            "a package-cache read must not move the session"
+        );
+
+        let config = server.resolve_path("src/config.h").await.unwrap();
+        assert!(
+            std::path::Path::new(&config).starts_with(&project_root),
+            "relative path left the project: {config}"
+        );
     }
 
     #[cfg(not(feature = "no-jail"))]
@@ -695,15 +795,13 @@ mod resolve_path_tests {
         assert_eq!(session.project_root.as_deref(), Some(root_value.as_str()));
     }
 
-    // #707: a mid-session worktree switch moves shell_cwd into a nested linked
-    // worktree (own `.git` *file*) while project_root stays at initialize-time.
-    // The path `src/lib.rs` deliberately also exists relative to the test
-    // process CWD (`rust/`): the server's `p.exists()` probe used to
-    // short-circuit on exactly that and serve the stale root copy before the
-    // divergent-checkout precedence could apply.
+    // #2262: a session cwd inside a nested linked worktree (own `.git` file)
+    // does not move the base of relative paths. `src/lib.rs` also exists
+    // relative to the test process CWD (`rust/`); neither that nor the
+    // worktree may win over the project root.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn resolve_path_prefers_worktree_copy_after_mid_session_switch() {
+    async fn resolve_path_stays_in_project_root_with_a_worktree_shell_cwd() {
         let _iso = lean_ctx::core::data_dir::isolated_data_dir();
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -712,36 +810,20 @@ mod resolve_path_tests {
         std::fs::create_dir_all(wt.join("src")).unwrap();
         std::fs::write(wt.join(".git"), "gitdir: ../../../.git/worktrees/wt\n").unwrap();
         std::fs::create_dir_all(repo.join("src")).unwrap();
-        std::fs::write(repo.join("src/lib.rs"), "stale").unwrap();
-        std::fs::write(wt.join("src/lib.rs"), "fresh").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "root").unwrap();
+        std::fs::write(wt.join("src/lib.rs"), "worktree").unwrap();
 
         let server = LeanCtxServer::new_with_project_root(Some(&root_value));
-        {
-            // The worktree switch as ctx_shell's cwd tracking records it.
-            let mut session = server.session.write().await;
-            session.shell_cwd = Some(wt.to_string_lossy().to_string());
-        }
+        server.session.write().await.shell_cwd = Some(wt.to_string_lossy().to_string());
 
         let out = server.resolve_path("src/lib.rs").await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&out).unwrap(),
-            "fresh",
-            "worktree copy must win over the stale project_root copy: {out}"
-        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "root", "{out}");
 
-        // Switching back restores the established precedence: without
-        // divergence the project_root fallback serves the root copy again.
-        // Probed via a path that does NOT exist relative to the test process
-        // CWD — `src/lib.rs` would hit the (intended) `p.exists()` fast path
-        // and resolve to the real checkout's file, making the assertion
-        // environment-dependent (that is exactly how CI diverged from local).
-        {
-            let mut session = server.session.write().await;
-            session.shell_cwd = Some(root_value.clone());
-        }
-        std::fs::write(repo.join("src/back_707.rs"), "stale").unwrap();
-        std::fs::write(wt.join("src/back_707.rs"), "fresh").unwrap();
-        let out = server.resolve_path("src/back_707.rs").await.unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), "stale");
+        let out = server
+            .resolve_path(".claude/worktrees/wt/src/lib.rs")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "worktree", "{out}");
+        assert_eq!(out.matches("worktrees").count(), 1, "doubled path: {out}");
     }
 }

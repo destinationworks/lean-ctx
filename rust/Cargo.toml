@@ -2,14 +2,15 @@
 # the separately governed Production SDK. `default-members` keeps ordinary
 # build/test/clippy commands scoped to the Engine and the crates split out of it
 # (lean-ctx-patterns, lean-ctx-compress, lean-ctx-workgraph, lean-ctx-fs,
-# lean-ctx-syntax, lean-ctx-doc) and the `lean-ctx` binary package above it,
+# lean-ctx-syntax, lean-ctx-doc, lean-ctx-activity, lean-ctx-tasks, lean-ctx-tripwires, lean-ctx-apps, lean-ctx-engine-ext, lean-ctx-time) and the `lean-ctx` binary package above it,
 # so their tests stay in every default run.
 [workspace]
 members = [
   ".",
   "crates/lean-ctx",
   "crates/lean-ctx-hooks",
-  "crates/lean-ctx-hive",
+  "crates/lean-ctx-shell-policy",
+  "crates/lean-ctx-cloud",
   "crates/lean-ctx-server",
   "crates/lean-ctx-proxy",
   "crates/lean-ctx-ocla",
@@ -22,17 +23,26 @@ members = [
   "crates/leanctx-native-storage",
   "crates/lean-ctx-embed",
   "crates/lean-ctx-doc",
+  "crates/lean-ctx-activity",
+  "crates/lean-ctx-tasks",
+  "crates/lean-ctx-tripwires",
+  "crates/lean-ctx-apps",
+  "crates/lean-ctx-engine-ext",
+  "crates/lean-ctx-time",
 ]
-default-members = [".", "crates/lean-ctx", "crates/lean-ctx-hooks", "crates/lean-ctx-hive", "crates/lean-ctx-server", "crates/lean-ctx-proxy", "crates/lean-ctx-fs", "crates/lean-ctx-patterns", "crates/lean-ctx-compress", "crates/lean-ctx-syntax", "crates/lean-ctx-workgraph", "crates/lean-ctx-doc"]
+default-members = [".", "crates/lean-ctx", "crates/lean-ctx-hooks", "crates/lean-ctx-shell-policy", "crates/lean-ctx-cloud", "crates/lean-ctx-server", "crates/lean-ctx-proxy", "crates/lean-ctx-fs", "crates/lean-ctx-patterns", "crates/lean-ctx-compress", "crates/lean-ctx-syntax", "crates/lean-ctx-workgraph", "crates/lean-ctx-doc", "crates/lean-ctx-activity", "crates/lean-ctx-tasks", "crates/lean-ctx-tripwires", "crates/lean-ctx-apps", "crates/lean-ctx-engine-ext", "crates/lean-ctx-time"]
 
 # The Engine library. The `lean-ctx` binary (and the published crate name users
 # install) lives in crates/lean-ctx, which depends on this package, so crates
 # split upward out of the Engine can sit between the two.
 [package]
 name = "lean-ctx-engine"
-version = "3.12.2"
+version = "3.12.17"
 edition = "2024"
 autobins = false
+# Integration tests are listed below: one binary instead of one per
+# tests/*.rs file (each links the whole Engine).
+autotests = false
 description = "LeanCTX | Air-gapped OSS library (destinationworks fork): zero-network runtime for local context compression hooks."
 license = "Apache-2.0"
 repository = "https://github.com/destinationworks/lean-ctx"
@@ -40,11 +50,17 @@ homepage = "https://github.com/destinationworks/lean-ctx"
 readme = "README.md"
 keywords = ["context-gateway", "mcp", "llm", "ai-agents", "context"]
 categories = ["development-tools"]
-exclude = ["examples/", "tests/", "crates/"]
+exclude = ["examples/", "tests/", "crates/", "fuzz/"]
 
 [lib]
 name = "lean_ctx"
 path = "src/lib.rs"
+
+# The Engine's integration tests: tests/engine.rs holds them as modules,
+# including those that need a process of their own (crates/lean-ctx-shell-policy/tests/fresh_process.rs).
+[[test]]
+name = "engine"
+path = "tests/engine.rs"
 
 [[example]]
 name = "gen_tdd_schema"
@@ -121,15 +137,16 @@ grammar-julia = ["tree-sitter", "lean-ctx-syntax/grammar-julia"]
 wasm = ["dep:wasmi"]
 
 [dependencies]
-lean-ctx-ocla = { path = "crates/lean-ctx-ocla", version = "5.0.0" }
-lean-ctx-protocol = { path = "crates/lean-ctx-protocol", version = "0.5.0" }
-lean-ctx-workgraph = { path = "crates/lean-ctx-workgraph", version = "0.1.0" }
-lean-ctx-patterns = { path = "crates/lean-ctx-patterns", version = "0.1.0" }
-lean-ctx-compress = { path = "crates/lean-ctx-compress", version = "0.1.0" }
-lean-ctx-fs = { path = "crates/lean-ctx-fs", version = "0.1.0" }
-lean-ctx-syntax = { path = "crates/lean-ctx-syntax", version = "0.1.0" }
-lean-ctx-doc = { path = "crates/lean-ctx-doc", version = "0.1.0" }
-rmcp = { version = "2", features = [
+lean-ctx-ocla = { path = "crates/lean-ctx-ocla", version = "10.0.0" }
+lean-ctx-protocol = { path = "crates/lean-ctx-protocol", version = "0.10.1" }
+lean-ctx-workgraph = { path = "crates/lean-ctx-workgraph", version = "0.6.0" }
+lean-ctx-patterns = { path = "crates/lean-ctx-patterns", version = "0.1.1" }
+lean-ctx-compress = { path = "crates/lean-ctx-compress", version = "0.1.1" }
+lean-ctx-fs = { path = "crates/lean-ctx-fs", version = "0.2.2" }
+lean-ctx-syntax = { path = "crates/lean-ctx-syntax", version = "0.1.2" }
+lean-ctx-doc = { path = "crates/lean-ctx-doc", version = "0.2.2" }
+lean-ctx-activity = { path = "crates/lean-ctx-activity", version = "0.2.0" }
+rmcp = { version = "3", features = [
   "server",
   "client",
   "transport-io",
@@ -177,12 +194,12 @@ thiserror = "2.0"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["codec"] }
 dirs = "6.0"
-chrono = { version = "0.4", features = ["serde"] }
+lean-ctx-time = { path = "crates/lean-ctx-time", version = "0.1.0" }
 toml = "1.1"
 toml_edit = "0.25"
 similar = "3.1"
 flate2 = "1.1"
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 tree-sitter = { version = "0.26", optional = true }
 # platform-verifier: validate TLS against the OS trust store (corp proxy CAs),
 # not just compiled-in webpki-roots. Opt-in per-agent via RootCerts::PlatformVerifier.
@@ -462,7 +479,7 @@ keyring = { version = "3.6.3", default-features = false, features = ["sync-secre
 
 [dev-dependencies]
 # Test helpers only: env mutation under the shared test lock, listing counter.
-lean-ctx-fs = { path = "crates/lean-ctx-fs", version = "0.1.0", features = ["test-support"] }
+lean-ctx-fs = { path = "crates/lean-ctx-fs", version = "0.2.2", features = ["test-support"] }
 leanctx-verify = { path = "../packages/leanctx-verify" }
 criterion = { version = "0.8", features = ["html_reports"] }
 filetime = "0.2"
@@ -485,12 +502,17 @@ harness = false
 # Protocol 0.5.0 is the in-tree migration release; keep workspace/root builds
 # on these exact local bytes until that release is published to crates.io.
 # Remove this entry only after publication and registry-version verification.
-# rmcp 2.0.0 keeps completed response-send tasks in a JoinSet until shutdown,
-# which grows RSS for long-lived MCP sessions. Keep this vendored patch until
-# modelcontextprotocol/rust-sdk ships the continuous drain fix.
-# Also patched: OAuth discovery ignores a 200 status page on the MCP endpoint
-# instead of reading it as resource metadata (#1391, transport/auth.rs).
+# rmcp 3.9.0 with two lean-ctx patches: a one-shot transport releases its
+# service even when the caller has disconnected (transport.rs), and a request
+# without inline lifecycle metadata before initialize is handed back to the
+# caller, which answers -32601 so MCP Go SDK clients fall back to initialize
+# (#1454, service/server.rs). The JoinSet drain (#1161) and the status-page fix
+# for OAuth discovery (#1391) are upstream since 3.x; the #1391 regression test
+# stays in transport/auth.rs.
+# oauth2 5.0.0 (rmcp auth) with chrono replaced by lean-ctx-time
+# (RUSTSEC-2026-0543); wire formats unchanged, see crates/vendor/oauth2.
 [patch.crates-io]
 lean-ctx-protocol = { path = "crates/lean-ctx-protocol" }
 rmcp = { path = "crates/vendor/rmcp" }
 rmcp-macros = { path = "crates/vendor/rmcp-macros" }
+oauth2 = { path = "crates/vendor/oauth2" }

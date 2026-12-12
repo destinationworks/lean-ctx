@@ -178,7 +178,14 @@ pub(crate) fn cmd_engine(args: &[String]) {
             run: Box::new(|| lean_ctx::core::intelligence_runtime::run(&args[1..])),
         };
         let delivered = deliver_engine_document(operation, call, &mut std::io::stdout());
-        exit_unless_delivered("engine runtime", delivered, |error| error.to_string());
+        exit_unless_delivered("engine runtime", delivered, |error| {
+            lean_ctx::core::intelligence_runtime::error_message(&error)
+        });
+        if std::io::IsTerminal::is_terminal(&std::io::stdout())
+            && let Some(note) = lean_ctx::core::intelligence_runtime::human_note(&args[1..])
+        {
+            eprintln!("{note}");
+        }
         return;
     }
     // The stdin lock ends with this statement: an operation that reads its
@@ -1223,7 +1230,7 @@ mod tests {
         let call = |source: &'static str| EngineCall::<EngineCliError> {
             project_root: Some(root.clone()),
             run: Box::new(move || {
-                lean_ctx::core::context_admission::admit_context_source(source)
+                lean_ctx::core::context_admission::admit_instance_context_source(source)
                     .map(|admitted| serde_json::json!({ "view": admitted.text }).to_string())
                     .map_err(|_| EngineCliError::Host("source_withheld"))
             }),
@@ -1391,5 +1398,27 @@ mod tests {
         };
         assert_eq!(sidecar.pack_name.as_deref(), Some("host-scope-pack"));
         assert!(receipt_store::latest(roots::ENGINE_KEY, 8).is_empty());
+    }
+
+    #[test]
+    fn runtime_usage_error_names_the_install_commands() {
+        use lean_ctx::core::intelligence_runtime::InstallError;
+        use lean_ctx::core::intelligence_runtime::error_message;
+        let text = error_message(&InstallError::Usage);
+        assert!(text.starts_with("invalid runtime installer arguments\n"));
+        assert!(text.contains("lean-ctx setup runtime install "));
+        // The named command is the one `setup runtime` dispatches as the
+        // signed-channel install, not a text only.
+        assert_eq!(
+            lean_ctx::core::intelligence_runtime::plain_install(&["install".to_owned()]),
+            Some([
+                "sync-configured".to_owned(),
+                "--accept-proprietary".to_owned()
+            ])
+        );
+        assert_eq!(
+            error_message(&InstallError::Manifest),
+            InstallError::Manifest.to_string()
+        );
     }
 }

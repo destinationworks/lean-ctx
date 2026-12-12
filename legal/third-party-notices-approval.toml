@@ -1,5 +1,5 @@
 schema = "leanctx.third-party-notices-approval/v1"
-approved_content_sha256 = "bc5157a267362bf62cd31153e55401fe219fd7ae5693892df93e9ddb2d4bc977"
+approved_content_sha256 = "a65ba2d51d96151edf226d25d1a2340dd050ef7e7ac29be0898665eb478a3540"
 approving_owner = "Yves Gugger"
-approval_evidence = "Copyright owner approval of the generated THIRD_PARTY_NOTICES (GENERATED AND APPROVED variant of scripts/generate-third-party-notices.py) for 3.12.2: only the workspace crate versions moved 3.12.1 -> 3.12.2 in Cargo.lock and the SBOM; same 558 components and licenses. Owner okay in the 3.12.x integration lead session on 2026-11-04 (answer \"Freigeben\" to the notices question naming old fdf3c5f9 and new pending e24024a7)."
-approved_at = "2026-11-03"
+approval_evidence = "Copyright owner approval of the generated THIRD_PARTY_NOTICES (GENERATED AND APPROVED variant of scripts/generate-third-party-notices.py) for release 3.12.17 after the 3.12.17 version bump (Cargo.lock, SBOM, asset-manifest and npm package-lock digests; serde/serde_core/serde_derive 1.0.229 -> 1.0.230, same license; no new crate, no license change), given in the Claude Code session on 2026-12-09."
+approved_at = "2026-12-09"

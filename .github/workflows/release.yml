@@ -195,6 +195,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
       - name: Verify exact release tag coupling
         run: python3 scripts/check-release-tag.py "${GITHUB_REF_NAME}" --root .
+      # rc4-320: a crate whose packaged files changed since the previous release
+      # tag but kept its version is skipped on crates.io as "already published"
+      # (or breaks every crate built on it). The guard lists the remote's tags
+      # and fetches only the base tag's tip (depth 1), not all of them.
+      - name: Verify changed crates carry a new version
+        run: python3 scripts/check-crate-version-bumps.py --tag "${GITHUB_REF_NAME}" --fetch-base origin --root .
       # The pinned Agent Tools SDK must declare support for this engine version,
       # or verify_agent_context_e2e.py fails on every build leg — after each has
       # compiled a full release binary. Catch it here, before the matrix starts.
@@ -263,6 +269,40 @@ jobs:
           path: ${{ runner.temp }}/ip-provenance-release-report.json
           if-no-files-found: ignore
 
+  agent-bench-gate:
+    # rel12 WP4: the fixed agent task suite (scripts/benchmark/agent-suite)
+    # must not regress. It scores the committed, content-free traces
+    # against the stored baseline; no agent runs here. While no
+    # agent-suite/baseline.json is committed the gate is report-only: it
+    # prints "no baseline recorded yet — report only" and exits 0. Once the
+    # baseline exists it blocks: missing or invalid traces or baseline, a
+    # failed task or a drop of more than 5 percentage points on any metric
+    # refuse the release. The mode is decided by the scorer from the file's
+    # presence, not by continue-on-error, so real failures stay visible. The
+    # traces need not match the tag's Engine version (owner decision):
+    # recording is a separate manual step.
+    name: Release gates (agent benchmark suite)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4 # v4
+        with:
+          persist-credentials: false
+      - name: Verify agent benchmark scorer contract
+        run: python3 -m unittest discover -s scripts/tests -p test_agent_suite.py -v
+      - name: Score the recorded agent suite against its baseline
+        run: >-
+          python3 -I scripts/benchmark/agent_suite.py gate
+          --output "$RUNNER_TEMP/agent-suite-gate.json"
+      - name: Upload agent suite report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agent-suite-gate-report
+          path: ${{ runner.temp }}/agent-suite-gate.json
+          if-no-files-found: ignore
+
   build:
     name: Build ${{ matrix.artifact || matrix.target }}
     # A main prebuild, or a tag without a verified prebuild (fallback). It
@@ -315,6 +355,10 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-22.04-arm
             musl: true
+            # v3.12.12: three runs in a row lost this runner in the fat-LTO
+            # build (16 GB RAM); see the "Add swap" step.
+            cargo_jobs: 1
+            swap_gb: 16
             wheel_distribution: thinkery-leanctx-engine
             wheel_platform: musllinux_1_2_aarch64
 
@@ -392,6 +436,28 @@ jobs:
               output.writelines(f"{name}={value}\n" for name, value in zip(names, values))
           print("Production runtime channel configured from repository variables")
           PY
+
+      # The fat-LTO, codegen-units=1 release build of the engine peaks near
+      # the 16 GB of an ubuntu-22.04-arm runner. For v3.12.12 the
+      # aarch64-musl build lost its runner three times (a shutdown signal,
+      # exit 143, while compiling lean-ctx-server; then "lost communication
+      # ... starves it for CPU/Memory"), while v3.12.11 built in 16 min on the
+      # same config. Swap turns that peak into a slowdown instead of a killed
+      # runner (the same fix as ci.yml's test job), and `cargo_jobs: 1` keeps
+      # other crates from compiling beside the big ones. The release profile
+      # is unchanged, so the binary stays comparable.
+      - name: Add swap
+        if: runner.os == 'Linux' && matrix.swap_gb
+        shell: bash
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l "${{ matrix.swap_gb }}G" /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null
+          sudo swapon /mnt/swapfile
+          free -h
+          df -h / /mnt
 
       - name: Install musl tools
         if: matrix.musl == true && matrix.zig != true
@@ -512,6 +578,7 @@ jobs:
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
+          CARGO_BUILD_JOBS: ${{ matrix.cargo_jobs || env.CARGO_BUILD_JOBS }}
         run: |
           features="${{ matrix.cargo_features }}"
           feature_args=()
@@ -830,7 +897,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: [plan, resolve-prebuild, sdk-gate, delivery-gate, ip-provenance-gate, build, build-windows]
+    needs: [plan, resolve-prebuild, sdk-gate, delivery-gate, ip-provenance-gate, agent-bench-gate, build, build-windows]
     # Tag pushes only, after every gate, with exactly one artifact source:
     # this run's build, or the verified main prebuild of the same commit.
     if: >-
@@ -838,6 +905,7 @@ jobs:
       github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
       needs.plan.outputs.mode == 'release' &&
       needs.sdk-gate.result == 'success' && needs.delivery-gate.result == 'success' &&
+      needs.agent-bench-gate.result == 'success' &&
       needs.ip-provenance-gate.result == 'success' && needs.resolve-prebuild.result == 'success' &&
       ((needs.resolve-prebuild.outputs.reuse == 'true' &&
         needs.build.result == 'skipped' && needs.build-windows.result == 'skipped') ||
@@ -1009,10 +1077,14 @@ jobs:
           PREV_TAG=$(gh release list --repo "${GITHUB_REPOSITORY}" \
             --exclude-drafts --exclude-pre-releases --limit 100 \
             --json tagName | jq -r --arg current "$GITHUB_REF_NAME" '
-              [.[]
-                | select(.tagName != $current)
-                | select(.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
-              ][0].tagName // empty
+              # The highest release below this one, by version: a backport
+              # published after a newer release is no base.
+              def key: ltrimstr("v") | split(".") | map(tonumber);
+              ($current | key) as $limit
+              | [.[].tagName
+                | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                | select(key < $limit)
+              ] | sort_by(key) | last // empty
             ')
           test -n "$PREV_TAG"
           PREV_VERSION="${PREV_TAG#v}"
@@ -1111,9 +1183,11 @@ jobs:
         working-directory: cockpit
         run: |
           set -euo pipefail
+          # Exact identity: only cockpit-release.yml on main of the Cockpit
+          # repository signs the Cockpit checksums (no other ref, no branch).
           cosign verify-blob \
             --signature COCKPIT_SHA256SUMS.sig --certificate COCKPIT_SHA256SUMS.pem \
-            --certificate-identity-regexp "^https://github\\.com/${COCKPIT_REPOSITORY}/\\.github/workflows/cockpit-release\\.yml@" \
+            --certificate-identity "https://github.com/${COCKPIT_REPOSITORY}/.github/workflows/cockpit-release.yml@refs/heads/main" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             COCKPIT_SHA256SUMS
           test "$(wc -l < COCKPIT_SHA256SUMS)" -eq 7
@@ -1151,10 +1225,113 @@ jobs:
           PY
           done
 
-  publish-release:
-    name: Publish GitHub Release
+  homebrew-bottles:
+    # The tap formula installs prebuilt binaries, but without a bottle Homebrew
+    # treats it as a source build and refuses it on macOS unless current
+    # Command Line Tools are installed (F57). Repack the verified engine and
+    # Cockpit archives into one bottle per platform and attach them to the
+    # draft; update-homebrew lists them in the formula.
+    #
+    # Owner decision 25.11. (F57): fail closed. publish-release waits for this job, so
+    # a Homebrew failure holds the whole release (GitHub, crates, npm, PyPI)
+    # on the draft instead of publishing a release whose tap formula falls back
+    # to a source build. Recovery: fix the cause and re-run this job (or "Re-run
+    # failed jobs"); bottles are reproducible, so a rerun replaces them with
+    # identical files, and publish-release continues. See
+    # docs/ga/release-checklist.md.
+    name: Release gates (Homebrew bottles)
     needs: [release, cockpit-assets]
     if: ${{ !cancelled() && needs.release.result == 'success' && needs.cockpit-assets.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The formula pins these digests. update-homebrew takes them from here,
+    # computed from the bytes this job verified and built, never from files
+    # downloaded again from the release (anyone who can write release assets
+    # could swap a bottle and its checksum file together).
+    outputs:
+      engine_sha256sums: ${{ steps.bottles.outputs.engine_sha256sums }}
+      cockpit_sha256sums: ${{ steps.bottles.outputs.cockpit_sha256sums }}
+      bottle_sha256sums: ${{ steps.bottles.outputs.bottle_sha256sums }}
+    permissions:
+      contents: write # read and extend the draft release's assets
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COCKPIT_REPOSITORY: ${{ vars.LEANCTX_COCKPIT_RELEASE_REPOSITORY }}
+    steps:
+      - uses: actions/checkout@v4 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download the signed engine and Cockpit archives
+        run: |
+          set -euo pipefail
+          [[ "$COCKPIT_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+            || { echo "::error::Set the repository variable LEANCTX_COCKPIT_RELEASE_REPOSITORY"; exit 1; }
+          mkdir -p homebrew-in
+          patterns=(--pattern SHA256SUMS --pattern SHA256SUMS.sig --pattern SHA256SUMS.pem
+                    --pattern COCKPIT_SHA256SUMS --pattern COCKPIT_SHA256SUMS.sig --pattern COCKPIT_SHA256SUMS.pem)
+          for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+            patterns+=(--pattern "lean-ctx-${target}.tar.gz" --pattern "lean-ctx-cockpit-${target}.tar.gz")
+          done
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir homebrew-in "${patterns[@]}"
+
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - name: Verify both checksum signatures
+        working-directory: homebrew-in
+        run: |
+          set -euo pipefail
+          [[ "$COCKPIT_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+            || { echo "::error::Set the repository variable LEANCTX_COCKPIT_RELEASE_REPOSITORY"; exit 1; }
+          # Exact identities: SHA256SUMS was signed by this run's release job
+          # (release.yml on this tag), the Cockpit checksums by
+          # cockpit-release.yml on main. A signature from any other ref fails.
+          cosign verify-blob \
+            --signature SHA256SUMS.sig --certificate SHA256SUMS.pem \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            SHA256SUMS
+          cosign verify-blob \
+            --signature COCKPIT_SHA256SUMS.sig --certificate COCKPIT_SHA256SUMS.pem \
+            --certificate-identity "https://github.com/${COCKPIT_REPOSITORY}/.github/workflows/cockpit-release.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            COCKPIT_SHA256SUMS
+
+      - name: Build the bottles
+        id: bottles
+        run: |
+          set -euo pipefail
+          # The script checks every archive against the verified checksums.
+          python3 -I scripts/homebrew-formula.py bottles \
+            --version "${GITHUB_REF_NAME#v}" \
+            --engine-dir homebrew-in --cockpit-dir homebrew-in \
+            --sha256sums homebrew-in/SHA256SUMS \
+            --cockpit-sha256sums homebrew-in/COCKPIT_SHA256SUMS \
+            --out homebrew-bottles
+          cat homebrew-bottles/HOMEBREW_BOTTLES_SHA256SUMS
+          test "$(wc -l < homebrew-bottles/HOMEBREW_BOTTLES_SHA256SUMS)" -eq 4
+          # Single-line job outputs (base64) of the verified checksum files.
+          {
+            echo "engine_sha256sums=$(base64 -w0 homebrew-in/SHA256SUMS)"
+            echo "cockpit_sha256sums=$(base64 -w0 homebrew-in/COCKPIT_SHA256SUMS)"
+            echo "bottle_sha256sums=$(base64 -w0 homebrew-bottles/HOMEBREW_BOTTLES_SHA256SUMS)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attach the bottles to the draft
+        run: |
+          set -euo pipefail
+          # Bottles are byte-for-byte reproducible, so a rerun replaces them
+          # with identical files. Replacing is allowed only on the draft: a
+          # published release's assets are never overwritten.
+          draft="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)"
+          [[ "$draft" == "true" ]] \
+            || { echo "::error::${GITHUB_REF_NAME} is no longer a draft; not replacing its assets"; exit 1; }
+          gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber \
+            homebrew-bottles/*.bottle.tar.gz homebrew-bottles/HOMEBREW_BOTTLES_SHA256SUMS
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [release, cockpit-assets, homebrew-bottles]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.cockpit-assets.result == 'success' && needs.homebrew-bottles.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
@@ -1314,6 +1491,14 @@ jobs:
             exit 0
           fi
           # Publish the dependency graph from leaves to the engine.
+          TIME_VERSION="$(grep -m1 '^version' crates/lean-ctx-time/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if ! curl -fsSL -H "User-Agent: lean-ctx-release" \
+               "https://crates.io/api/v1/crates/lean-ctx-time/${TIME_VERSION}" >/dev/null 2>&1; then
+            echo "Publishing lean-ctx-time ${TIME_VERSION} to crates.io first..."
+            publish lean-ctx-time
+            echo "Waiting 30s for crates.io index propagation..."
+            sleep 30
+          fi
           PROTO_VERSION="$(grep -m1 '^version' crates/lean-ctx-protocol/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
           if ! curl -fsSL -H "User-Agent: lean-ctx-release" \
                "https://crates.io/api/v1/crates/lean-ctx-protocol/${PROTO_VERSION}" >/dev/null 2>&1; then
@@ -1386,16 +1571,37 @@ jobs:
             echo "Waiting 30s for crates.io index propagation..."
             sleep 30
           fi
+          # lean-ctx-activity (used by the Engine) and lean-ctx-tasks (used by the
+          # Cloud connector, the MCP server and the binary) build on lean-ctx-fs and
+          # lean-ctx-protocol, so they go after those and before the Engine.
+          ACTIVITY_VERSION="$(grep -m1 '^version' crates/lean-ctx-activity/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if ! curl -fsSL -H "User-Agent: lean-ctx-release" \
+               "https://crates.io/api/v1/crates/lean-ctx-activity/${ACTIVITY_VERSION}" >/dev/null 2>&1; then
+            echo "Publishing lean-ctx-activity ${ACTIVITY_VERSION} to crates.io first..."
+            publish lean-ctx-activity
+            echo "Waiting 30s for crates.io index propagation..."
+            sleep 30
+          fi
+          TASKS_VERSION="$(grep -m1 '^version' crates/lean-ctx-tasks/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if ! curl -fsSL -H "User-Agent: lean-ctx-release" \
+               "https://crates.io/api/v1/crates/lean-ctx-tasks/${TASKS_VERSION}" >/dev/null 2>&1; then
+            echo "Publishing lean-ctx-tasks ${TASKS_VERSION} to crates.io first..."
+            publish lean-ctx-tasks
+            echo "Waiting 30s for crates.io index propagation..."
+            sleep 30
+          fi
           # `cargo package` verifies the engine from its packaged source after
           # its published protocol dependencies are available and local
           # `[patch.crates-io]` entries have been stripped. Packaging the
           # Engine library (lean-ctx-engine) together with the `lean-ctx`
           # binary crate verifies the binary against the just-packaged Engine.
           # This must pass before we promise that `cargo install lean-ctx` works.
-          cargo package --locked -p lean-ctx-engine -p lean-ctx-hooks -p lean-ctx-hive -p lean-ctx-server -p lean-ctx-proxy -p lean-ctx
+          cargo package --locked -p lean-ctx-engine -p lean-ctx-engine-ext -p lean-ctx-apps -p lean-ctx-shell-policy -p lean-ctx-hooks -p lean-ctx-cloud -p lean-ctx-server -p lean-ctx-proxy -p lean-ctx
           # Verification is intentionally mandatory: source packages cannot rely
           # on this repository's local `[patch.crates-io]` entries.
-          # Release order: the Engine first, then the agent hooks and the Hive
+          # Release order: the Engine first, then the engine modules split above it
+          # (lean-ctx-engine-ext), then the shell-allowlist policy above both,
+          # then the agent hooks, the OSS apps crate (lean-ctx-apps) and the Cloud
           # connector above it, the MCP server (which uses both) and the proxy
           # (whose tests use the server), then the binary crate on top of all.
           ENGINE_VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -1403,6 +1609,22 @@ jobs:
                "https://crates.io/api/v1/crates/lean-ctx-engine/${ENGINE_VERSION}" >/dev/null 2>&1; then
             echo "Publishing lean-ctx-engine ${ENGINE_VERSION} to crates.io first..."
             publish lean-ctx-engine
+            echo "Waiting 30s for crates.io index propagation..."
+            sleep 30
+          fi
+          ENGINE_EXT_VERSION="$(grep -m1 '^version' crates/lean-ctx-engine-ext/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if ! curl -fsSL -H "User-Agent: lean-ctx-release" \
+               "https://crates.io/api/v1/crates/lean-ctx-engine-ext/${ENGINE_EXT_VERSION}" >/dev/null 2>&1; then
+            echo "Publishing lean-ctx-engine-ext ${ENGINE_EXT_VERSION} to crates.io..."
+            publish lean-ctx-engine-ext
+            echo "Waiting 30s for crates.io index propagation..."
+            sleep 30
+          fi
+          POLICY_VERSION="$(grep -m1 '^version' crates/lean-ctx-shell-policy/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if ! curl -fsSL -H "User-Agent: lean-ctx-release" \
+               "https://crates.io/api/v1/crates/lean-ctx-shell-policy/${POLICY_VERSION}" >/dev/null 2>&1; then
+            echo "Publishing lean-ctx-shell-policy ${POLICY_VERSION} to crates.io..."
+            publish lean-ctx-shell-policy
             echo "Waiting 30s for crates.io index propagation..."
             sleep 30
           fi
@@ -1414,11 +1636,19 @@ jobs:
             echo "Waiting 30s for crates.io index propagation..."
             sleep 30
           fi
-          HIVE_VERSION="$(grep -m1 '^version' crates/lean-ctx-hive/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          APPS_VERSION="$(grep -m1 '^version' crates/lean-ctx-apps/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
           if ! curl -fsSL -H "User-Agent: lean-ctx-release" \
-               "https://crates.io/api/v1/crates/lean-ctx-hive/${HIVE_VERSION}" >/dev/null 2>&1; then
-            echo "Publishing lean-ctx-hive ${HIVE_VERSION} to crates.io..."
-            publish lean-ctx-hive
+               "https://crates.io/api/v1/crates/lean-ctx-apps/${APPS_VERSION}" >/dev/null 2>&1; then
+            echo "Publishing lean-ctx-apps ${APPS_VERSION} to crates.io..."
+            publish lean-ctx-apps
+            echo "Waiting 30s for crates.io index propagation..."
+            sleep 30
+          fi
+          CLOUD_VERSION="$(grep -m1 '^version' crates/lean-ctx-cloud/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if ! curl -fsSL -H "User-Agent: lean-ctx-release" \
+               "https://crates.io/api/v1/crates/lean-ctx-cloud/${CLOUD_VERSION}" >/dev/null 2>&1; then
+            echo "Publishing lean-ctx-cloud ${CLOUD_VERSION} to crates.io..."
+            publish lean-ctx-cloud
             echo "Waiting 30s for crates.io index propagation..."
             sleep 30
           fi
@@ -1542,60 +1772,49 @@ jobs:
 
   update-homebrew:
     name: Update Homebrew
-    needs: publish-release
-    if: ${{ !cancelled() && needs.publish-release.result == 'success' }}
+    needs: [publish-release, homebrew-bottles]
+    if: ${{ !cancelled() && needs.publish-release.result == 'success' && needs.homebrew-bottles.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Download checksums and extract platform hashes
-        id: checksums
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4 # v4
+        with:
+          persist-credentials: false
 
-          gh release download "${GITHUB_REF_NAME}" \
-            --repo yvgude/lean-ctx --pattern "SHA256SUMS" --dir .
-
-          AARCH64_DARWIN=$(grep "aarch64-apple-darwin\.tar\.gz" SHA256SUMS | awk '{print $1}')
-          X86_64_DARWIN=$(grep "x86_64-apple-darwin\.tar\.gz" SHA256SUMS | awk '{print $1}')
-          AARCH64_LINUX_GNU=$(grep "aarch64-unknown-linux-gnu\.tar\.gz" SHA256SUMS | awk '{print $1}')
-          X86_64_LINUX_GNU=$(grep "x86_64-unknown-linux-gnu\.tar\.gz" SHA256SUMS | awk '{print $1}')
-          # Never publish a formula with an empty or ambiguous digest.
-          for sha in "$AARCH64_DARWIN" "$X86_64_DARWIN" "$AARCH64_LINUX_GNU" "$X86_64_LINUX_GNU"; do
-            printf '%s\n' "$sha" | grep -Eqx '[0-9a-f]{64}' \
-              || { echo "::error::SHA256SUMS lacks a unique Homebrew platform digest"; exit 1; }
-          done
-
-          echo "aarch64_darwin_sha=${AARCH64_DARWIN}" >> "$GITHUB_OUTPUT"
-          echo "x86_64_darwin_sha=${X86_64_DARWIN}" >> "$GITHUB_OUTPUT"
-          echo "aarch64_linux_sha=${AARCH64_LINUX_GNU}" >> "$GITHUB_OUTPUT"
-          echo "x86_64_linux_sha=${X86_64_LINUX_GNU}" >> "$GITHUB_OUTPUT"
-
-          # The Cockpit bundles were verified (cosign + checksums) by cockpit-assets.
-          gh release download "${GITHUB_REF_NAME}" \
-            --repo yvgude/lean-ctx --pattern "COCKPIT_SHA256SUMS" --dir .
-          for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
-            sha=$(awk -v f="lean-ctx-cockpit-${target}.tar.gz" '$2 == f { print $1 }' COCKPIT_SHA256SUMS)
-            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no Cockpit checksum for ${target}"; exit 1; }
-            echo "cockpit_${target//-/_}_sha=${sha}" >> "$GITHUB_OUTPUT"
-          done
+      - name: Take the verified checksums and check the published bottles
         env:
           GH_TOKEN: ${{ github.token }}
+          ENGINE_SHA256SUMS: ${{ needs.homebrew-bottles.outputs.engine_sha256sums }}
+          COCKPIT_SHA256SUMS: ${{ needs.homebrew-bottles.outputs.cockpit_sha256sums }}
+          BOTTLE_SHA256SUMS: ${{ needs.homebrew-bottles.outputs.bottle_sha256sums }}
+        run: |
+          set -euo pipefail
+          mkdir homebrew-sums && cd homebrew-sums
+          # The digests the formula pins come from homebrew-bottles (signature
+          # verified, bottles built from those bytes), not from checksum files
+          # downloaded again from the release.
+          printf '%s' "$ENGINE_SHA256SUMS" | base64 -d > SHA256SUMS
+          printf '%s' "$COCKPIT_SHA256SUMS" | base64 -d > COCKPIT_SHA256SUMS
+          printf '%s' "$BOTTLE_SHA256SUMS" | base64 -d > HOMEBREW_BOTTLES_SHA256SUMS
+          test "$(wc -l < HOMEBREW_BOTTLES_SHA256SUMS)" -eq 4
+          gh release download "${GITHUB_REF_NAME}" --repo yvgude/lean-ctx --pattern '*.bottle.tar.gz'
+          # Every bottle the formula lists must be the published file.
+          sha256sum --check --strict HOMEBREW_BOTTLES_SHA256SUMS
 
       - name: Clone and generate binary formula
         env:
           HOMEBREW_SSH_KEY: ${{ secrets.HOMEBREW_SSH_KEY }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.checksums.outputs.version }}"
-          AARCH64_DARWIN_SHA="${{ steps.checksums.outputs.aarch64_darwin_sha }}"
-          X86_64_DARWIN_SHA="${{ steps.checksums.outputs.x86_64_darwin_sha }}"
-          AARCH64_LINUX_SHA="${{ steps.checksums.outputs.aarch64_linux_sha }}"
-          X86_64_LINUX_SHA="${{ steps.checksums.outputs.x86_64_linux_sha }}"
-          COCKPIT_AARCH64_DARWIN_SHA="${{ steps.checksums.outputs.cockpit_aarch64_apple_darwin_sha }}"
-          COCKPIT_X86_64_DARWIN_SHA="${{ steps.checksums.outputs.cockpit_x86_64_apple_darwin_sha }}"
-          COCKPIT_AARCH64_LINUX_SHA="${{ steps.checksums.outputs.cockpit_aarch64_unknown_linux_gnu_sha }}"
-          COCKPIT_X86_64_LINUX_SHA="${{ steps.checksums.outputs.cockpit_x86_64_unknown_linux_gnu_sha }}"
+          VERSION="${GITHUB_REF_NAME#v}"
           RELEASE_URL="https://github.com/yvgude/lean-ctx/releases/download/v${VERSION}"
+
+          # Fails on a missing or ambiguous digest, so no formula is published
+          # with an empty one.
+          python3 -I scripts/homebrew-formula.py formula \
+            --version "${VERSION}" --release-url "${RELEASE_URL}" \
+            --sha256sums homebrew-sums/SHA256SUMS \
+            --cockpit-sha256sums homebrew-sums/COCKPIT_SHA256SUMS \
+            --bottle-sha256sums homebrew-sums/HOMEBREW_BOTTLES_SHA256SUMS > lean-ctx.rb
 
           KEY_DIR="${RUNNER_TEMP}/homebrew-ssh"
           install -d -m 700 "${KEY_DIR}"
@@ -1606,87 +1825,7 @@ jobs:
 
           git clone "git@github.com:yvgude/homebrew-lean-ctx.git"
           cd homebrew-lean-ctx
-
-          cat > Formula/lean-ctx.rb <<EOF
-          class LeanCtx < Formula
-            desc "Local engine for the LeanCTX Context Gateway for AI Systems"
-            homepage "https://leanctx.com"
-            version "${VERSION}"
-            # Engine: Apache-2.0. Bundled LeanCTX Cockpit binary: LeanCTX Cockpit
-            # EULA (LicenseRef-LeanCTX-Cockpit-EULA), which SPDX cannot express.
-            license all_of: ["Apache-2.0", :cannot_represent]
-
-            # Semantic search (ctx_semantic_search / embeddings) loads
-            # libonnxruntime at runtime; the engine resolves it from the
-            # Homebrew prefix lib dir. Without this dependency the dylib is
-            # absent and ORT init fails. See issue #544.
-            depends_on "onnxruntime"
-
-            on_macos do
-              if Hardware::CPU.arm?
-                url "${RELEASE_URL}/lean-ctx-aarch64-apple-darwin.tar.gz"
-                sha256 "${AARCH64_DARWIN_SHA}"
-
-                resource "cockpit" do
-                  url "${RELEASE_URL}/lean-ctx-cockpit-aarch64-apple-darwin.tar.gz"
-                  sha256 "${COCKPIT_AARCH64_DARWIN_SHA}"
-                end
-              else
-                url "${RELEASE_URL}/lean-ctx-x86_64-apple-darwin.tar.gz"
-                sha256 "${X86_64_DARWIN_SHA}"
-
-                resource "cockpit" do
-                  url "${RELEASE_URL}/lean-ctx-cockpit-x86_64-apple-darwin.tar.gz"
-                  sha256 "${COCKPIT_X86_64_DARWIN_SHA}"
-                end
-              end
-            end
-
-            on_linux do
-              if Hardware::CPU.arm?
-                url "${RELEASE_URL}/lean-ctx-aarch64-unknown-linux-gnu.tar.gz"
-                sha256 "${AARCH64_LINUX_SHA}"
-
-                resource "cockpit" do
-                  url "${RELEASE_URL}/lean-ctx-cockpit-aarch64-unknown-linux-gnu.tar.gz"
-                  sha256 "${COCKPIT_AARCH64_LINUX_SHA}"
-                end
-              else
-                url "${RELEASE_URL}/lean-ctx-x86_64-unknown-linux-gnu.tar.gz"
-                sha256 "${X86_64_LINUX_SHA}"
-
-                resource "cockpit" do
-                  url "${RELEASE_URL}/lean-ctx-cockpit-x86_64-unknown-linux-gnu.tar.gz"
-                  sha256 "${COCKPIT_X86_64_LINUX_SHA}"
-                end
-              end
-            end
-
-            def install
-              bin.install "lean-ctx"
-              # The signed Cockpit bundle; lean-ctx verifies and imports it from
-              # share/lean-ctx/cockpit on the first \`lean-ctx cockpit\`.
-              resource("cockpit").stage do
-                (share/"lean-ctx/cockpit").install "channel.json", "channel.sig",
-                                                   "archive.tar.gz", "manifest.json", "manifest.sig"
-              end
-            end
-
-            def caveats
-              <<~TEXT
-                The lean-ctx engine is licensed under Apache-2.0.
-                The bundled LeanCTX Cockpit (lean-ctx cockpit) is free to use, including
-                commercially, under the LeanCTX Cockpit EULA; it is not open source.
-              TEXT
-            end
-
-            test do
-              assert_match "lean-ctx ${VERSION}", shell_output("#{bin}/lean-ctx --version")
-              assert_path_exists share/"lean-ctx/cockpit/manifest.json"
-            end
-          end
-          EOF
-          sed -i 's/^          //' Formula/lean-ctx.rb
+          cp ../lean-ctx.rb Formula/lean-ctx.rb
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

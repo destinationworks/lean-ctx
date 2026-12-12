@@ -32,13 +32,46 @@ const ALIAS_END: &str = "# <<< lean-ctx agent aliases <<<";
 const DROPIN_ZSH: &str = "00-lean-ctx.zsh";
 const DROPIN_SH: &str = "00-lean-ctx.sh";
 
-const KNOWN_AGENT_ENV_VARS: &[&str] = &[
+/// Variables an agent host sets in its agent's shell; the shell hook
+/// redirects through lean-ctx when one is set.
+pub const KNOWN_AGENT_ENV_VARS: &[&str] = &[
     "LEAN_CTX_AGENT",
     "CLAUDECODE",
     "CODEBUDDY",
     "CODEX_CLI_SESSION",
     "GEMINI_SESSION",
 ];
+
+/// Further variables only an agent's process carries, beyond
+/// [`KNOWN_AGENT_ENV_VARS`]. Together they are the one list of agent
+/// markers ([`agent_env_marker`]) for commands an agent must not run.
+pub const MORE_AGENT_ENV_VARS: &[&str] = &[
+    "CURSOR_AGENT",
+    "CURSOR_TASK_ID",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "LEAN_CTX_AGENT_ID",
+    "LCTX_AGENT_ID",
+    "AI_AGENT",
+];
+
+/// Every agent marker: [`KNOWN_AGENT_ENV_VARS`], then [`MORE_AGENT_ENV_VARS`].
+pub fn agent_env_markers() -> impl Iterator<Item = &'static str> {
+    KNOWN_AGENT_ENV_VARS
+        .iter()
+        .chain(MORE_AGENT_ENV_VARS)
+        .copied()
+}
+
+/// The first agent marker `is_set` reports.
+pub fn agent_env_marker(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
+    agent_env_markers().find(|name| is_set(name))
+}
+
+/// The first agent marker set (non-empty) in this process's environment.
+pub fn env_agent_marker() -> Option<&'static str> {
+    agent_env_marker(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
 
 const AGENT_ALIASES: &[(&str, &str)] = &[
     ("claude", "claude"),
@@ -227,13 +260,13 @@ impl BackupStamp {
     /// Capture the current UTC time. Call this **once** at the top of
     /// an install run.
     fn now() -> Self {
-        Self::at(chrono::Utc::now())
+        Self::at(lean_ctx_time::UtcDateTime::now())
     }
 
     /// Inject a specific moment in time. Used by tests; can also be
     /// used in future to align migration backups with a user-supplied
     /// release marker.
-    fn at(stamp: chrono::DateTime<chrono::Utc>) -> Self {
+    fn at(stamp: lean_ctx_time::UtcDateTime) -> Self {
         Self(stamp.format("%Y%m%dT%H%M%SZ").to_string())
     }
 
@@ -242,6 +275,32 @@ impl BackupStamp {
         let file_name = path.file_name().and_then(|n| n.to_str())?;
         Some(path.with_file_name(format!("{file_name}.lean-ctx-{}.bak", self.0)))
     }
+}
+
+/// Whether the shell hook or the agent aliases are installed for `home`: a
+/// fenced block in one of the rc files, a drop-in next to one, or a hook file
+/// `init` wrote into `config_dir`. `update` refreshes only an installed hook
+/// and never installs one (launch 09.12.2026).
+pub fn installed_in(home: &Path, config_dir: Option<&Path>) -> bool {
+    let in_rc = [SLOT_ZSHENV, SLOT_BASHENV, SLOT_ZSHRC, SLOT_BASHRC]
+        .iter()
+        .any(|slot| {
+            std::fs::read_to_string(home.join(slot.rc_file))
+                .is_ok_and(|text| text.contains(slot.marker_start))
+                || home.join(slot.dropin_dir).join(slot.dropin_file).exists()
+        });
+    in_rc
+        || config_dir.is_some_and(|dir| {
+            ["bash", "zsh", "fish", "ps1"]
+                .iter()
+                .any(|ext| dir.join(format!("shell-hook.{ext}")).exists())
+        })
+}
+
+/// [`installed_in`] for this user's home and lean-ctx config directory.
+pub fn is_installed() -> bool {
+    let config_dir = crate::core::paths::config_dir().ok();
+    dirs::home_dir().is_some_and(|home| installed_in(&home, config_dir.as_deref()))
 }
 
 /// Save a *timestamped* sibling backup of `path` before a destructive
@@ -621,9 +680,10 @@ fn build_env_check() -> String {
     format!("[[ {} ]]", checks.join(" || "))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub mod test_helpers {
-    use super::*;
+    use super::redirect_block;
     pub fn redirect_block_for_test(exec_var: &str, env_check: &str) -> String {
         redirect_block(exec_var, env_check)
     }
@@ -633,14 +693,41 @@ pub mod test_helpers {
 mod tests {
     use super::*;
 
+    /// Launch 09.12.2026 (W3 finding 1): `update` asks this before it
+    /// refreshes; a bare-binary home has no hook, so none is written.
+    #[test]
+    fn installed_in_sees_only_an_existing_hook() {
+        let home = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        assert!(!installed_in(home.path(), Some(config.path())));
+        // An rc file without our block does not count.
+        std::fs::write(home.path().join(".bashrc"), "export PATH=$PATH:/x\n").unwrap();
+        assert!(!installed_in(home.path(), Some(config.path())));
+        std::fs::write(
+            home.path().join(".bashrc"),
+            format!("{ALIAS_START}\nalias x=y\n{ALIAS_END}\n"),
+        )
+        .unwrap();
+        assert!(installed_in(home.path(), None));
+        // A drop-in counts.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other.path().join(".zshenv.d")).unwrap();
+        std::fs::write(other.path().join(".zshenv.d").join(DROPIN_ZSH), "x").unwrap();
+        assert!(installed_in(other.path(), None));
+        // A hook file `init` wrote counts.
+        let bare = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join("shell-hook.zsh"), "x").unwrap();
+        assert!(installed_in(bare.path(), Some(config.path())));
+    }
+
     /// Fixed deterministic stamp for tests that don't care about
     /// distinguishing migration generations. Tests that *do* care
     /// (e.g. the no-clobber regression) construct their own.
     fn test_stamp() -> BackupStamp {
         BackupStamp::at(
-            chrono::DateTime::parse_from_rfc3339("2026-05-11T20:38:45Z")
+            lean_ctx_time::OffsetDateTime::parse_from_rfc3339("2026-05-11T20:38:45Z")
                 .unwrap()
-                .with_timezone(&chrono::Utc),
+                .to_utc(),
         )
     }
 
@@ -925,14 +1012,14 @@ mod tests {
         // not silently overwrite each other. We pin two different
         // stamps directly instead of sleeping past a second boundary.
         let stamp_first = BackupStamp::at(
-            chrono::DateTime::parse_from_rfc3339("2026-05-11T20:38:45Z")
+            lean_ctx_time::OffsetDateTime::parse_from_rfc3339("2026-05-11T20:38:45Z")
                 .unwrap()
-                .with_timezone(&chrono::Utc),
+                .to_utc(),
         );
         let stamp_later = BackupStamp::at(
-            chrono::DateTime::parse_from_rfc3339("2026-05-12T09:00:00Z")
+            lean_ctx_time::OffsetDateTime::parse_from_rfc3339("2026-05-12T09:00:00Z")
                 .unwrap()
-                .with_timezone(&chrono::Utc),
+                .to_utc(),
         );
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".zshenv.d")).unwrap();

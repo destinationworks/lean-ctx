@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use super::paths::{
     augment_cli_settings_path, augment_vscode_mcp_path, claude_mcp_json_path,
     cline_cli_mcp_settings_path, cline_mcp_path, codebuddy_mcp_json_path, codewhale_detect_path,
-    codewhale_mcp_json_path, detect_vibe_path, omp_agent_dir, omp_mcp_path, qoder_all_mcp_paths,
-    qodercli_settings_path, qoderwork_mcp_path, roo_mcp_path, vibe_config_path,
-    vscode_insiders_mcp_path, vscode_mcp_path, zed_config_dir, zed_settings_path,
+    codewhale_mcp_json_path, detect_vibe_path, goose_config_dir, muse_config_dir,
+    muse_settings_path, omp_agent_dir, omp_mcp_path, qoder_all_mcp_paths, qodercli_settings_path,
+    qoderwork_mcp_path, roo_mcp_path, vibe_config_path, vscode_insiders_mcp_path, vscode_mcp_path,
+    zed_config_dir, zed_settings_path,
 };
 use super::types::{ConfigType, EditorTarget};
 
@@ -91,6 +92,15 @@ pub fn build_targets(home: &Path) -> Vec<EditorTarget> {
             config_path: codewhale_mcp_json_path(home),
             detect_path: codewhale_detect_path(home),
             config_type: ConfigType::CodeWhale,
+        },
+        EditorTarget {
+            name: "Muse Code",
+            agent_key: "muse".to_string(),
+            // #2198: Meta Muse Code user settings,
+            // `$XDG_CONFIG_HOME/muse/settings.json` (default `~/.config/muse`).
+            config_path: muse_settings_path(home),
+            detect_path: detect_muse_path(home),
+            config_type: ConfigType::MuseSettings,
         },
         EditorTarget {
             name: "Grok",
@@ -279,6 +289,13 @@ pub fn build_targets(home: &Path) -> Vec<EditorTarget> {
             config_type: ConfigType::McpJson,
         },
         EditorTarget {
+            name: "Goose",
+            agent_key: "goose".to_string(),
+            config_path: goose_config_dir(home).join("config.yaml"),
+            detect_path: goose_config_dir(home),
+            config_type: ConfigType::GooseYaml,
+        },
+        EditorTarget {
             name: "Continue",
             agent_key: "continue".to_string(),
             config_path: home.join(".continue/mcp.json"),
@@ -349,14 +366,8 @@ pub fn detect_omp_path(home: &Path) -> PathBuf {
         return state_dir;
     }
 
-    let which_cmd = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(output) = std::process::Command::new(which_cmd).arg("omp").output()
-        && output.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(path) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) {
-            return PathBuf::from(path);
-        }
+    if let Some(path) = crate::core::pathutil::find_on_path("omp") {
+        return path;
     }
 
     PathBuf::from("/nonexistent")
@@ -404,13 +415,8 @@ fn detect_qoderwork_path(home: &Path) -> PathBuf {
 }
 
 fn detect_qodercli_path(home: &Path) -> PathBuf {
-    let which_cmd = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(output) = std::process::Command::new(which_cmd)
-        .arg("qodercli")
-        .output()
-        && output.status.success()
-    {
-        return PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if let Some(path) = crate::core::pathutil::find_on_path("qodercli") {
+        return path;
     }
 
     let settings_path = qodercli_settings_path(home);
@@ -418,6 +424,25 @@ fn detect_qodercli_path(home: &Path) -> PathBuf {
         return settings_path;
     }
 
+    PathBuf::from("/nonexistent")
+}
+
+/// Muse Code counts as installed when its config dir holds a file Muse Code
+/// itself owns: `settings.json` or the user `skills/` dir. A bare `muse`
+/// binary or dir is no evidence — the MusE MIDI sequencer ships a `muse`
+/// binary and `~/.config/MusE`, which a case-insensitive macOS volume also
+/// resolves as `~/.config/muse`. A fresh Muse Code without either is wired
+/// with `lean-ctx init --agent muse`.
+fn detect_muse_path(home: &Path) -> PathBuf {
+    let dir = muse_config_dir(home);
+    let settings = dir.join("settings.json");
+    if settings.is_file() {
+        return settings;
+    }
+    let skills = dir.join("skills");
+    if skills.is_dir() {
+        return skills;
+    }
     PathBuf::from("/nonexistent")
 }
 
@@ -457,11 +482,7 @@ fn detect_sublime_mcp_path(home: &Path) -> PathBuf {
 }
 
 pub fn detect_claude_path() -> PathBuf {
-    let which_cmd = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(output) = std::process::Command::new(which_cmd).arg("claude").output()
-        && output.status.success()
-        && let Some(path) = first_existing_command_path(&output.stdout)
-    {
+    if let Some(path) = crate::core::pathutil::find_on_path("claude") {
         return path;
     }
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
@@ -491,23 +512,9 @@ pub fn detect_claude_path() -> PathBuf {
     PathBuf::from("/nonexistent")
 }
 
-fn first_existing_command_path(stdout: &[u8]) -> Option<PathBuf> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .find(|path| path.exists())
-}
-
 pub fn detect_codebuddy_path() -> PathBuf {
-    let which_cmd = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(output) = std::process::Command::new(which_cmd)
-        .arg("codebuddy")
-        .output()
-        && output.status.success()
-    {
-        return PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if let Some(path) = crate::core::pathutil::find_on_path("codebuddy") {
+        return path;
     }
     if let Ok(dir) = std::env::var("CODEBUDDY_CONFIG_DIR") {
         let dir = dir.trim();
@@ -534,11 +541,8 @@ pub fn detect_codebuddy_path() -> PathBuf {
 }
 
 pub fn detect_augment_path(home: &Path) -> PathBuf {
-    let which_cmd = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(output) = std::process::Command::new(which_cmd).arg("auggie").output()
-        && output.status.success()
-    {
-        return PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if let Some(path) = crate::core::pathutil::find_on_path("auggie") {
+        return path;
     }
     let augment_dir = home.join(".augment");
     if augment_dir.exists() {
@@ -643,10 +647,7 @@ pub fn detect_codex_path(home: &Path) -> PathBuf {
     if codex_dir.exists() {
         return codex_dir;
     }
-    let which_cmd = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(output) = std::process::Command::new(which_cmd).arg("codex").output()
-        && output.status.success()
-    {
+    if crate::core::pathutil::find_on_path("codex").is_some() {
         return codex_dir;
     }
     PathBuf::from("/nonexistent")
@@ -686,11 +687,8 @@ pub fn detect_vscode_path() -> PathBuf {
             }
         }
     }
-    let which_cmd = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(output) = std::process::Command::new(which_cmd).arg("code").output()
-        && output.status.success()
-    {
-        return PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if let Some(path) = crate::core::pathutil::find_on_path("code") {
+        return path;
     }
     PathBuf::from("/nonexistent")
 }
@@ -878,6 +876,38 @@ mod augment_tests {
     }
 
     #[test]
+    fn build_targets_registers_muse_code_with_its_settings_writer() {
+        // #2198: Muse Code is its own agent key backed by the settings.json
+        // writer that understands `schema_version` and the legacy root.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        let muse: Vec<_> = build_targets(home)
+            .into_iter()
+            .filter(|t| t.agent_key == "muse")
+            .collect();
+        assert_eq!(muse.len(), 1, "exactly one Muse Code target");
+        assert_eq!(muse[0].name, "Muse Code");
+        assert_eq!(muse[0].config_path, muse_settings_path(home));
+        assert!(muse[0].config_path.ends_with("muse/settings.json"));
+        assert!(matches!(muse[0].config_type, ConfigType::MuseSettings));
+    }
+
+    #[test]
+    fn muse_code_is_detected_only_by_files_it_owns() {
+        // A bare `muse` config dir (MusE sequencer on a case-insensitive
+        // volume) is no evidence; Muse Code's own settings file is.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        let dir = home.join(".config").join("muse");
+        std::fs::create_dir_all(&dir).expect("muse dir");
+        std::fs::write(dir.join("MusE.cfg"), "<muse/>").expect("sequencer config");
+        assert!(!detect_muse_path(home).exists(), "bare dir must not detect");
+
+        std::fs::write(dir.join("settings.json"), "{\"schema_version\":1}").expect("settings");
+        assert_eq!(detect_muse_path(home), dir.join("settings.json"));
+    }
+
+    #[test]
     fn build_targets_points_codewhale_at_the_legacy_config_when_only_it_exists() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = tmp.path();
@@ -999,35 +1029,6 @@ mod augment_tests {
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(json["mcpServers"].get("lean-ctx").is_none());
         assert_eq!(json["mcpServers"]["other"]["command"], "other-bin");
-    }
-
-    #[test]
-    fn command_locator_uses_first_existing_crlf_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let first = tmp.path().join("Claude Code").join("claude.cmd");
-        let second = tmp.path().join("claude.exe");
-        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
-        std::fs::write(&first, "").unwrap();
-        std::fs::write(&second, "").unwrap();
-        let output = format!("\r\n{}\r\n{}\r\n", first.display(), second.display());
-
-        assert_eq!(
-            first_existing_command_path(output.as_bytes()),
-            Some(first),
-            "Windows 'where' output must be parsed one path per line"
-        );
-    }
-
-    #[test]
-    fn command_locator_skips_unusable_paths() {
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("missing.cmd");
-        let valid = tmp.path().join("claude.cmd");
-        std::fs::write(&valid, "").unwrap();
-        let output = format!("{}\n{}\n", missing.display(), valid.display());
-
-        assert_eq!(first_existing_command_path(output.as_bytes()), Some(valid));
-        assert_eq!(first_existing_command_path(b"\r\n  \r\n"), None);
     }
 }
 

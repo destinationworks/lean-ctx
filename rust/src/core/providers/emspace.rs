@@ -810,13 +810,12 @@ fn unix_secs() -> u64 {
 }
 
 /// The exclusive index lock of `project_root`, held while the returned file
-/// is open; `None` when another process holds it or it cannot be created.
-fn index_lock(project_root: &str) -> Option<std::fs::File> {
+/// is held; `None` when another process holds it or it cannot be created.
+fn index_lock(project_root: &str) -> Option<crate::core::file_lock::FlockGuard> {
     index_lock_in(&crate::core::property_graph::graph_dir(project_root))
 }
 
-fn index_lock_in(dir: &Path) -> Option<std::fs::File> {
-    use fs2::FileExt;
+fn index_lock_in(dir: &Path) -> Option<crate::core::file_lock::FlockGuard> {
     std::fs::create_dir_all(dir).ok()?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -824,8 +823,9 @@ fn index_lock_in(dir: &Path) -> Option<std::fs::File> {
         .write(true)
         .open(dir.join("emspace-index.lock"))
         .ok()?;
-    file.try_lock_exclusive().ok()?;
-    Some(file)
+    crate::core::file_lock::FlockGuard::try_exclusive(file)
+        .ok()
+        .flatten()
 }
 
 /// The open sessions of the linked space as a block for the agent bus
@@ -865,7 +865,19 @@ pub(crate) fn open_sessions_block(project_root: &str) -> Option<String> {
 pub fn admitted_sessions_block(project_root: &str) -> Option<String> {
     let block = open_sessions_block(project_root)?;
     let origin = "provider:emspace/sessions";
-    let admitted = crate::core::context_admission::admit_source(&block, origin, false).ok()?;
+    let admitted = crate::core::context_admission::admit_source(
+        &block,
+        origin,
+        false,
+        // Other sessions wrote this block (pz21 §1.1, `bus_message`).
+        &crate::core::context_admission::origin::SourceClass::External(
+            crate::core::context_admission::origin::InputOrigin::new(
+                crate::core::context_admission::origin::InputKind::BusMessage,
+                "emspace:sessions",
+            ),
+        ),
+    )
+    .ok()?;
     crate::core::context_admission::capture::note_source_id(origin);
     Some(admitted)
 }

@@ -69,7 +69,7 @@ use serde::{Deserialize, Serialize};
 
 /// Default ceiling of the store when neither the override nor a disk budget
 /// is set.
-pub(crate) const DEFAULT_STORE_MB: u64 = 1024;
+pub(crate) const DEFAULT_STORE_MB: u64 = 4096;
 /// Room reserved at entry for the records a lifecycle writes afterwards: one
 /// trace sidecar (≤ 256 KiB), one observation, the egress records and index
 /// entries.
@@ -381,7 +381,7 @@ fn store(dir: &Path, ledger: &Ledger, answered: &[PathBuf]) {
     }
 }
 
-fn lock(dir: &Path) -> Option<std::fs::File> {
+fn lock(dir: &Path) -> Option<crate::core::file_lock::FlockGuard> {
     std::fs::create_dir_all(dir).ok()?;
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -391,9 +391,7 @@ fn lock(dir: &Path) -> Option<std::fs::File> {
         .ok()?;
     // Windows reports a held lock as ERROR_LOCK_VIOLATION, not `WouldBlock`;
     // the shared helper waits on both instead of giving up at once.
-    crate::core::file_lock::acquire_exclusive_timeout(&file, LOCK_WAIT)
-        .ok()
-        .map(|()| file)
+    crate::core::file_lock::FlockGuard::exclusive_timeout(file, LOCK_WAIT).ok()
 }
 
 /// The ledger no longer describes the files: the next writer counts them.
@@ -506,8 +504,9 @@ pub(crate) fn write<T>(
     }
 }
 
-/// The store's ceiling in bytes; `None`: no ceiling.
-pub(crate) fn ceiling_bytes() -> Option<u64> {
+/// The store's ceiling in bytes; `None`: no ceiling. The one source the
+/// write path, the maintenance pass and `lean-ctx doctor` judge by.
+pub fn ceiling_bytes() -> Option<u64> {
     limit_bytes()
 }
 
