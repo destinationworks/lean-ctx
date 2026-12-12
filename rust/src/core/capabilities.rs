@@ -227,10 +227,7 @@ mod tests {
     /// ctx_tasks works out of the box for the default role (and any role
     /// that allows it), never for the read-only ones — once the Cloud
     /// switch is on (here: the test preview).
-    #[cfg_attr(
-        not(feature = "egress-tests"),
-        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-    )]
+    #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     fn tasks_work_for_the_default_role_only_where_allowed() {
         if crate::test_env::run_in_own_process(

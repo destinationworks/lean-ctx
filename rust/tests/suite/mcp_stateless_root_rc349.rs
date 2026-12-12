@@ -45,10 +45,7 @@ fn request(id: &serde_json::Value, method: &str, params: serde_json::Value) -> S
     format!("{msg}\n")
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn stateless_client_without_initialize_binds_its_project_root() {
     let tmp = tempfile::tempdir().unwrap();

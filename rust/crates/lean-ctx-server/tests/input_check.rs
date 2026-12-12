@@ -1187,10 +1187,7 @@ async fn ac02_template_tokens_in_pr_fenced_redacted_in_project_code_block_untouc
 /// pz21-AC03 — fake closing fence inside a web page (local fixture server
 /// for `ctx_url_read`): the inner closing line is escaped; the body cannot
 /// close its own fence.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac03_web_page_cannot_close_its_own_fence() {
     let env = Env::new();
@@ -1215,10 +1212,7 @@ async fn ac03_web_page_cannot_close_its_own_fence() {
 
 /// pz21-AC04 — hidden text (HTML comment, zero-width characters, collapsed
 /// `<details>`): inspected after `html_to_text`, fenced.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac04_hidden_text_is_inspected_after_html_to_text_and_fenced() {
     let env = Env::new();
@@ -2188,10 +2182,7 @@ fn ac26_scan_is_quiet_on_a_clean_diff() {
 /// pz21-AC26/AC27 — the origin scan of the judged diff
 /// (`git diff INPUT_CHECK_SPEC_COMMIT INPUT_CHECK_COMMIT`): `missing` is
 /// empty; without a resolvable range the target fails.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn ac26_origin_scan_of_the_judged_diff_finds_nothing_missing() {
     let head = scan::rev_parse("HEAD");

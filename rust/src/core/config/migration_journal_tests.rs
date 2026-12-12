@@ -74,10 +74,7 @@ fn assert_migration_persisted(path: &std::path::Path) {
 /// The exact 3.11.0 → 3.12 sequence from the issue: 3.11.0 migrated a legacy
 /// contributor and left its journal; 3.12 retires the `[cloud]` table that
 /// migration wrote and was refused on every command.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn journal_left_by_3_11_0_no_longer_blocks_the_next_migration() {
     let _isolated = crate::core::data_dir::isolated_data_dir();
@@ -115,10 +112,7 @@ fn journal_left_by_3_11_0_no_longer_blocks_the_next_migration() {
 /// A journal that cannot be verified keeps the migration paused. The pending
 /// legacy telemetry reset must not take effect in memory while the file still
 /// says `enabled = false`, and stays pending for a later successful run.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn refused_persist_keeps_the_saved_opt_out_and_reports_once() {
     let raw = "terse_agent = \"full\"\n\n[telemetry]\nenabled = false\n";

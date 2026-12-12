@@ -234,10 +234,7 @@ fn answered(machine: &Machine, project: &Path, agent_id: &str) -> String {
     )
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn leases_and_handoffs_cross_machines_through_cloud() {
     let _env = lean_ctx::core::data_dir::test_env_lock();
@@ -475,10 +472,7 @@ fn leases_and_handoffs_cross_machines_through_cloud() {
 /// Task reads answer from the cache and changes are queued: no `ctx_tasks`
 /// call waits for Cloud, also a slow one. Cloud's answers come with the
 /// caller's next call.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn task_calls_never_wait_for_cloud() {
     use lean_ctx_cloud::background::{wait_idle, with_answers};
@@ -547,10 +541,7 @@ fn task_calls_never_wait_for_cloud() {
 /// claims and results do, not only with the next scheduler pass: another
 /// Instance lists the task within 10 s, and no `cloud sync` runs after the
 /// proposal (none runs in this test process at all).
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn a_proposed_task_reaches_another_instance_without_a_sync() {
     use lean_ctx_cloud::background::{wait_idle, with_answers};

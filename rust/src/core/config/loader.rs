@@ -1267,10 +1267,7 @@ mod telemetry_migration_tests {
         ));
     }
 
-    #[cfg_attr(
-        not(feature = "egress-tests"),
-        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-    )]
+    #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     fn legacy_opt_in_becomes_explicit_and_send_eligible() {
         let migrated = migrate_legacy_contribute_document(

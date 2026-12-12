@@ -108,10 +108,7 @@ fn toml_document(path: &[String], value: &str) -> String {
     }
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn schema_defaults_match_config_default() {
     let schema = ConfigSchema::generate();

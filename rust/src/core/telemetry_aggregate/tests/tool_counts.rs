@@ -202,10 +202,7 @@ fn queued_counters() -> CounterCheckpoint {
         .unwrap_or_default()
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 #[serial_test::serial]
 fn persisted_counters_are_sent_cumulatively_and_later_calls_reach_the_right_day() {

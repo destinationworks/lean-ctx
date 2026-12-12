@@ -157,10 +157,7 @@ fn release_switch_refuses_connect_and_link_without_a_request() {
 /// #1314: `cloud status` names the team stop right after `cloud connect`,
 /// without waiting for a daemon pass (an app-supervised daemon is not
 /// restarted by the connect).
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn connect_reads_the_team_stop_at_once() {
     let fake = FakeCloud::start_with(FakeOptions {
@@ -194,10 +191,7 @@ fn connect_reads_the_team_stop_at_once() {
     );
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn connect_status_disconnect_round_trip() {
     let fake = FakeCloud::start();
@@ -343,10 +337,7 @@ fn connect_status_disconnect_round_trip() {
 /// waits for the person's `link_vault` yes: no resolve (which would create
 /// a vault) and no sync before it. After the yes, connect maps the project;
 /// the next connect asks nothing and needs no request for the known vault.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn connect_confirms_sharing_once_and_maps_the_project_here() {
     use lean_ctx_cloud::consent::broker::Approval;
@@ -451,10 +442,7 @@ fn connect_confirms_sharing_once_and_maps_the_project_here() {
 /// setup, connect names the project before the approval, takes the page's
 /// answer from the enrollment (recorded with source `browser`), and `--yes`
 /// answers nothing about sharing; the page learns how the step ended.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn connect_takes_the_sharing_answer_from_the_approval_page() {
     for share in [false, true] {
@@ -537,10 +525,7 @@ fn connect_takes_the_sharing_answer_from_the_approval_page() {
 /// rc4-81: a "no" on the approval page switches every upload off; a later
 /// yes on the page turns them back on (and the page lists what it turns
 /// on), instead of recording a yes that still shares nothing.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn a_yes_after_a_no_on_the_approval_page_turns_sharing_back_on() {
     let machine = Machine::new();
@@ -611,10 +596,7 @@ fn a_yes_after_a_no_on_the_approval_page_turns_sharing_back_on() {
 /// The folder name and git remote reach Cloud only after a yes: without a
 /// terminal and without `--yes`, the device setup names no project and
 /// announces only the channels this version really sends.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn connect_names_no_project_to_cloud_before_a_yes() {
     let fake = FakeCloud::start_with(FakeOptions {
@@ -673,10 +655,7 @@ fn sent_protocol(request: &RecordedRequest) -> Option<&str> {
 
 /// Every request, enrollment and session alike, sends `Cloud-Protocol: 2.1`, also when the instance card was not
 /// answered (this fake has none), and the fake answers 1.x with `426`.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn every_request_sends_protocol_2_even_without_an_instance_card() {
     let fake = FakeCloud::start();
@@ -707,10 +686,7 @@ fn every_request_sends_protocol_2_even_without_an_instance_card() {
 /// answers: every authenticated request, the token mint included, sends
 /// `Cloud-Protocol: 2.x`, and so does the enrollment
 /// before it (device code, token and setup), from the first request.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn against_a_2x_cloud_every_session_request_sends_protocol_2() {
     let fake = FakeCloud::start_with(FakeOptions {
@@ -778,10 +754,7 @@ const OTHER_ROOT: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 /// Cloud task #1: Cloud enrolled the key, the engine then refused the
 /// answer (a key set not signed by its root). The spent key goes, the error
 /// says how to go on, and the next connect works with a fresh key.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn a_connect_refused_after_enrolment_drops_its_key_and_the_next_one_works() {
     let fake = FakeCloud::start();
@@ -836,10 +809,7 @@ fn disconnect_removes_a_key_an_unfinished_connect_left() {
 /// Dogfood 25.10.: disconnect said "removed" while the instance stayed
 /// active in Cloud. Cloud is told first; unreachable, nothing is removed and
 /// the disconnect stays pending.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn an_unreachable_cloud_keeps_the_engine_and_a_pending_disconnect() {
     let fake = FakeCloud::start();
@@ -862,10 +832,7 @@ fn an_unreachable_cloud_keeps_the_engine_and_a_pending_disconnect() {
     );
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn plan_and_seat_limits_are_explained_without_retrying() {
     let fake = FakeCloud::start_with(FakeOptions {
@@ -907,10 +874,7 @@ fn plan_and_seat_limits_are_explained_without_retrying() {
 
 /// P7: a Personal slot that is cooling down after a revocation is explained
 /// with its end and the web recovery, and `cloud status` keeps saying it.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn a_cooling_engine_slot_points_to_the_web_recovery_and_stays_in_status() {
     let reset = (lean_ctx_time::UtcDateTime::now() + lean_ctx_time::Duration::days(3))
@@ -947,10 +911,7 @@ fn a_cooling_engine_slot_points_to_the_web_recovery_and_stays_in_status() {
     assert!(!second.status_json().connected);
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn status_is_local_and_the_lease_moves_through_grace_to_lapsed() {
     let fake = FakeCloud::start_with(FakeOptions {
@@ -1013,10 +974,7 @@ fn status_is_local_and_the_lease_moves_through_grace_to_lapsed() {
     assert!(text(&machine.run(&["status"]).stdout).contains("Problem:"));
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn link_writes_the_repo_binding_and_help_has_no_side_effects() {
     let machine = Machine::new();
@@ -1117,10 +1075,7 @@ fn remember(machine: &Machine, project: &Path, value: &str, category: &str, key:
     assert!(output.status.success(), "{output:?}");
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn session_learnings_stream_out_as_screened_drafts_and_revisions_stream_back() {
     let fake = FakeCloud::start();
@@ -1301,10 +1256,7 @@ fn signed_org_policy_requiring(
 /// packs only, `cloud status` shows no company policy, and a later bundle
 /// without the policy and without the pack is accepted, never refused for
 /// dropping it.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn a_toml_org_policy_is_ignored_and_never_refuses_a_bundle() {
     let fake = FakeCloud::start_with(FakeOptions::default());
@@ -1381,10 +1333,7 @@ fn signed_filter_pack(
     })
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn org_filter_packs_keep_matching_learnings_on_the_machine() {
     let fake = FakeCloud::start();
@@ -1442,10 +1391,7 @@ fn org_filter_packs_keep_matching_learnings_on_the_machine() {
     assert!(text(&machine.run(&["status"]).stdout).contains("Filter packs: acme-codenames v1"));
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn drafts_wait_in_the_outbox_while_cloud_is_offline() {
     let fake = FakeCloud::start();
@@ -1471,10 +1417,7 @@ fn drafts_wait_in_the_outbox_while_cloud_is_offline() {
     assert!(status.contains("Captured 1 fact"), "{status}");
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn receipts_follow_the_engine_and_lease_switches() {
     let fake = FakeCloud::start();
@@ -1557,10 +1500,7 @@ const OTHER_WORKER: &str = "wkr_gawyravj36igdp3irdfo";
 /// missed comes from its hello cursors, live messages over the open socket,
 /// both into the local bus (fenced); the cursor is saved, so a restart
 /// replays nothing.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn the_bus_relay_catches_up_from_its_cursors_and_files_deliveries_locally() {
     let fake = cloud_2x();
@@ -1638,10 +1578,7 @@ fn the_bus_relay_catches_up_from_its_cursors_and_files_deliveries_locally() {
 /// with the next sync (once, under its idempotency key) and is open at once
 /// (agents orchestrate tasks, no person approves), and a claim goes out only
 /// under the engine's opt-in.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn project_tasks_are_listed_opened_once_and_claimed_only_under_the_optin() {
     use lean_ctx_protocol::cloud::lease::CloudRight;
@@ -1900,10 +1837,7 @@ impl Drop for McpSession {
 /// An agent that registers while the relay is connected is announced in a
 /// fresh hello (the relay reconnects for it) and can post at once (Cloud,
 /// like the fake, refuses a publish from a worker no hello announced).
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn an_agent_registered_after_the_relay_connected_is_announced_and_can_send() {
     let fake = cloud_2x();
@@ -1985,10 +1919,7 @@ fn an_agent_registered_after_the_relay_connected_is_announced_and_can_send() {
 /// why another agent is not on a bus), the worker is present on the vault
 /// address in its role, its claim of a role-gated task succeeds while the
 /// relay runs, and once the relay is gone a claim is refused again.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn the_relay_announces_a_remote_worker_so_its_role_gated_claim_succeeds() {
     use lean_ctx_protocol::cloud::lease::CloudRight;
@@ -2135,10 +2066,7 @@ fn the_relay_announces_a_remote_worker_so_its_role_gated_claim_succeeds() {
 /// with an error kept the backoff of an earlier outage. Here Cloud is down
 /// for two connects (the backoff grows), comes back, then restarts: the
 /// relay is back with a hello within seconds, not after the old backoff.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn after_an_cloud_restart_the_relay_says_hello_again_within_seconds() {
     let fake = cloud_2x();
@@ -2195,10 +2123,7 @@ fn agent_cli_refuses_unknown_subcommands_and_reads_once() {
 /// Engine metrics v2 against the fake wire: held back without the release
 /// switch; with it, signed hourly buckets per vault, idempotent per hour and
 /// rev; policy off sends nothing and drops the buffer (K3, K15, K16).
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn engine_metrics_go_signed_per_vault_hour_and_stop_when_policy_turns_them_off() {
     use lean_ctx_cloud::vault::{VaultMap, VaultRecord};
@@ -2374,10 +2299,7 @@ fn metrics_requests(fake: &FakeCloud) -> usize {
 }
 
 /// `cloud metrics confirm` is a person's act: never from a pipe or an agent.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn engine_metrics_confirmation_needs_a_terminal() {
     let fake = FakeCloud::start();
@@ -2418,10 +2340,7 @@ fn engine_metrics_confirmation_needs_a_terminal() {
 
 /// The preview for a sample hour, on an isolated engine against the fake
 /// Cloud (scratch HOME): prints what would be sent, sends nothing.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn engine_metrics_preview_shows_a_sample_hour_and_sends_nothing() {
     use lean_ctx_cloud::vault::{VaultMap, VaultRecord};

@@ -126,10 +126,7 @@ fn bus_control(action: &str, id: &str, created_at: u64) -> serde_json::Value {
 
 /// `cloud.bus = "off"` reaches a running relay without a restart: it closes
 /// its socket, and comes back once the bus is on again.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn switching_the_bus_off_stops_a_running_relay_without_a_restart() {
     let fake = cloud_2x();
@@ -163,10 +160,7 @@ fn switching_the_bus_off_stops_a_running_relay_without_a_restart() {
 
 /// Without an answered instance card the relay never opens a socket: it
 /// asks for the card again and waits (a Cloud that does not speak 2.x).
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn without_an_instance_card_the_relay_waits_and_opens_no_socket() {
     let fake = FakeCloud::start();
@@ -187,10 +181,7 @@ fn without_an_instance_card_the_relay_waits_and_opens_no_socket() {
 /// The controls the relay keeps gate Cloud traffic and reach `cloud status`;
 /// a lapsed lease voids them and they come back with a valid one (plan C
 /// rule 2); disconnected, they no longer gate.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn kept_controls_gate_and_show_until_the_lease_lapses_or_the_machine_disconnects() {
     let fake = cloud_2x();

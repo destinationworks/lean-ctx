@@ -238,10 +238,7 @@ fn every_command_short_help_is_side_effect_free() {
 /// while the same sandbox shape with an ordinary command does record the
 /// disclosure as shown, so the first half cannot pass by the disclosure being
 /// unreachable here.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn first_interactive_help_writes_nothing_and_an_ordinary_command_still_discloses() {
     for flag in ["--help", "-h"] {

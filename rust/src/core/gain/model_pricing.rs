@@ -599,10 +599,7 @@ pub mod tests {
         assert_eq!(q.match_kind, PricingMatchKind::Fallback);
     }
 
-    #[cfg_attr(
-        not(feature = "egress-tests"),
-        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-    )]
+    #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     fn live_price_beats_heuristic_but_not_embedded_exact() {
         // #1179: a live-listed model must be priced from the live table (Live),

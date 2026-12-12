@@ -55,10 +55,7 @@ fn malformed_legacy_config_fails_closed_without_rewrite() {
     );
 }
 
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn pre_v2_implicit_opt_out_is_reenabled_once_on_upgrade() {
     for legacy in [

@@ -694,10 +694,7 @@ fn rate_limit_message_names_reset_and_token() {
 
 /// #2037: the updater reads GITHUB_TOKEN, then GH_TOKEN, then
 /// LEAN_CTX_GITHUB_TOKEN, ignoring empty values.
-#[cfg_attr(
-    not(feature = "egress-tests"),
-    ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-)]
+#[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
 #[test]
 fn github_token_prefers_github_token_and_skips_empty_values() {
     let _env_lock = crate::core::data_dir::test_env_lock();

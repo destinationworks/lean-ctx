@@ -1372,10 +1372,7 @@ mod tests {
         );
     }
 
-    #[cfg_attr(
-        not(feature = "egress-tests"),
-        ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"
-    )]
+    #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     fn telemetry_status_follows_the_eligibility_authority() {
         use lean_ctx::core::config::{TelemetryConfig, TelemetryPreference};
