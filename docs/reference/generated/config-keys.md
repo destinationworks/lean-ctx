@@ -575,7 +575,7 @@ AI session summaries: periodic, semantically-recallable session digests
 
 Privacy-safe default-on telemetry with explicit opt-out
 
-- `enabled` (bool, default `true`) — Enable pseudonymous product telemetry (cumulative daily aggregates — no code, paths or PII)
+- `enabled` (bool, default `false`) — Enable pseudonymous product telemetry (cumulative daily aggregates — no code, paths or PII)
 - `preference` (enum: default_on | explicitly_enabled | explicitly_disabled, default `default_on`) — Whether telemetry is using the v4 default or an explicit user choice
 
 ## `[updates]`
