@@ -30,17 +30,17 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@ce64ddcb0d8d890d2df4a9d1c04ff297367dea2a # v3
+        uses: github/codeql-action/init@89716f1c7b395d312f59b6b513cd0a36c87abca5 # v4
         with:
           languages: ${{ matrix.language }}
           queries: security-extended
           config-file: ./.github/codeql-config.yml
 
       - name: Autobuild
-        uses: github/codeql-action/autobuild@ce64ddcb0d8d890d2df4a9d1c04ff297367dea2a # v3
+        uses: github/codeql-action/autobuild@89716f1c7b395d312f59b6b513cd0a36c87abca5 # v4
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@ce64ddcb0d8d890d2df4a9d1c04ff297367dea2a # v3
+        uses: github/codeql-action/analyze@89716f1c7b395d312f59b6b513cd0a36c87abca5 # v4
         with:
           category: "/language:${{ matrix.language }}"
 
@@ -59,13 +59,13 @@ jobs:
       # `cargo build --release` here took 14 of the job's 33 minutes and fed
       # the analysis nothing.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@ce64ddcb0d8d890d2df4a9d1c04ff297367dea2a # v3
+        uses: github/codeql-action/init@89716f1c7b395d312f59b6b513cd0a36c87abca5 # v4
         with:
           languages: rust
           build-mode: none
           config-file: ./.github/codeql-config.yml
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@ce64ddcb0d8d890d2df4a9d1c04ff297367dea2a # v3
+        uses: github/codeql-action/analyze@89716f1c7b395d312f59b6b513cd0a36c87abca5 # v4
         with:
           category: "/language:rust"
