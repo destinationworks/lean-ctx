@@ -537,7 +537,9 @@ fn try_gh_cli(title: &str, body: &str) -> bool {
 
 fn try_ureq_api(title: &str, body: &str) {
     let _ = (title, REPO, VERSION);
-    eprintln!("Remote GitHub issue submission is disabled in destinationworks air-gapped build. Saving report locally.");
+    eprintln!(
+        "Remote GitHub issue submission is disabled in destinationworks air-gapped build. Saving report locally."
+    );
     save_report_locally(body);
 }
 

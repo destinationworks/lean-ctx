@@ -179,8 +179,8 @@ pub mod a2a_transport;
 pub mod agent_identity;
 pub mod agent_templates;
 pub mod agents;
-pub mod canonical;
 pub mod airgap;
+pub mod canonical;
 pub mod cloud_gate;
 
 // ---------------------------------------------------------------------------

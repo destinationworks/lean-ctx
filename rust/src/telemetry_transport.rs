@@ -12,7 +12,10 @@ pub fn api_url() -> String {
 /// Product feedback submission is permanently disabled in the air-gapped build.
 pub fn submit_product_feedback(payload: &serde_json::Value) -> Result<String, String> {
     let _ = payload;
-    Err("Product feedback network submission is disabled in destinationworks air-gapped build".to_string())
+    Err(
+        "Product feedback network submission is disabled in destinationworks air-gapped build"
+            .to_string(),
+    )
 }
 
 /// Whether this process is a test (or `cargo run`) of a workspace crate: the

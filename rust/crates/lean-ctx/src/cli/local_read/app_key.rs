@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use super::{Code, Failure};
 
 /// The request header that carries the app key.
+#[allow(dead_code)]
 pub(crate) const HEADER: &str = "x-leanctx-app-key";
 
 /// The key file's name in the agent records directory.
@@ -36,6 +37,7 @@ pub(crate) const FILE: &str = lean_ctx::core::io_boundary::APP_KEY_FILE;
 /// other process may fill the prepared-frame store and push the app's
 /// frames out of it. The person task kinds (rc4-67): no other process may
 /// propose a task in the person's name.
+#[allow(dead_code)]
 pub(crate) const APP_ONLY: &[&str] = &[
     super::decisions_part::SEND,
     super::decisions_part::SUPERSEDE,
@@ -50,6 +52,7 @@ pub(crate) const APP_ONLY: &[&str] = &[
 ];
 
 /// Whether `kind` is answered only for a request with the app key.
+#[allow(dead_code)]
 pub(crate) fn guards(kind: &str) -> bool {
     APP_ONLY.contains(&kind)
 }

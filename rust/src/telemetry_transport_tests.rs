@@ -194,11 +194,7 @@ fn airgapped_build_never_opens_network_sockets_for_telemetry_or_feedback() {
     );
     assert!(submit_product_feedback(&serde_json::json!({"text": "hello"})).is_err());
     assert!(
-        delete_remote_telemetry(
-            "550e8400-e29b-41d4-a716-446655440000",
-            &"a".repeat(64)
-        )
-        .is_err()
+        delete_remote_telemetry("550e8400-e29b-41d4-a716-446655440000", &"a".repeat(64)).is_err()
     );
     assert_eq!(
         listener.accept().unwrap_err().kind(),

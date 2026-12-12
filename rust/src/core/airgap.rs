@@ -61,8 +61,12 @@ mod tests {
     fn cloud_and_hive_stay_off() {
         assert!(!crate::core::cloud_gate::CLOUD_AVAILABLE);
         assert!(!crate::core::cloud_gate::available_locally());
-        assert!(!crate::core::cloud_gate::available_for("https://cloud.leanctx.com"));
-        assert!(!crate::core::cloud_gate::available_for("http://127.0.0.1:1"));
+        assert!(!crate::core::cloud_gate::available_for(
+            "https://cloud.leanctx.com"
+        ));
+        assert!(!crate::core::cloud_gate::available_for(
+            "http://127.0.0.1:1"
+        ));
     }
 
     #[test]
@@ -89,7 +93,11 @@ mod tests {
                 .map(|l| l.split('#').next().unwrap_or("").trim())
                 .filter_map(|l| l.strip_prefix('"').and_then(|l| l.split('"').next()))
                 .collect();
-            assert_eq!(features, ["tree-sitter"], "{name}: default build must stay slim");
+            assert_eq!(
+                features,
+                ["tree-sitter"],
+                "{name}: default build must stay slim"
+            );
         }
     }
 
@@ -111,13 +119,28 @@ mod tests {
             "TcpStream::connect",
         ];
         let modules = [
-            ("telemetry_transport.rs", include_str!("../telemetry_transport.rs")),
-            ("core/updater/github_api.rs", include_str!("updater/github_api.rs")),
+            (
+                "telemetry_transport.rs",
+                include_str!("../telemetry_transport.rs"),
+            ),
+            (
+                "core/updater/github_api.rs",
+                include_str!("updater/github_api.rs"),
+            ),
             ("core/version_check.rs", include_str!("version_check.rs")),
             ("core/web/fetch.rs", include_str!("web/fetch.rs")),
-            ("core/embeddings/download.rs", include_str!("embeddings/download.rs")),
-            ("core/update_scheduler.rs", include_str!("update_scheduler.rs")),
-            ("core/telemetry_consent.rs", include_str!("telemetry_consent.rs")),
+            (
+                "core/embeddings/download.rs",
+                include_str!("embeddings/download.rs"),
+            ),
+            (
+                "core/update_scheduler.rs",
+                include_str!("update_scheduler.rs"),
+            ),
+            (
+                "core/telemetry_consent.rs",
+                include_str!("telemetry_consent.rs"),
+            ),
             ("core/cloud_gate.rs", include_str!("cloud_gate.rs")),
         ];
         for (name, source) in modules {
@@ -136,7 +159,10 @@ mod tests {
     #[test]
     fn build_identity_is_the_airgapped_fork() {
         let line = crate::core::integrity::origin_line();
-        assert!(line.contains(crate::core::integrity::AIRGAPPED_ORIGIN_MARKER), "{line}");
+        assert!(
+            line.contains(crate::core::integrity::AIRGAPPED_ORIGIN_MARKER),
+            "{line}"
+        );
         assert!(!line.contains("(official,"), "{line}");
     }
 }

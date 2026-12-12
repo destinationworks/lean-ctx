@@ -31,6 +31,7 @@ pub(crate) const PREPARE: &str = "chat.prepare";
 /// The `kind` values `chat.prepare` takes (listed in its capabilities row).
 pub(crate) const PREPARE_KINDS: &[&str] = &["post", "dm", "bus"];
 /// The kinds whose refusal wording depends on who asked (app or terminal).
+#[allow(dead_code)]
 pub(crate) const PERSON_POST_KINDS: &[&str] = &["chat.post", "chat.dm", "bus.post", PREPARE];
 /// Prepared frames kept at once.
 pub(crate) const MAX_PREPARED: usize = 64;
@@ -52,6 +53,7 @@ thread_local! {
 }
 
 /// Run `f` with the caller marked as LeanCTX Code or not.
+#[allow(dead_code)]
 pub(crate) fn with_app<T>(from_app: bool, f: impl FnOnce() -> T) -> T {
     let before = FROM_APP.with(|c| c.replace(from_app));
     let out = f();

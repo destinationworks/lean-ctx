@@ -213,6 +213,7 @@ async fn fetch_catalog(
 /// # Errors
 /// Network / decode errors propagate; the caller decides whether they matter
 /// (the background task just logs and keeps the previous table — fail-open).
+#[allow(clippy::unused_async)]
 pub async fn refresh_now(client: &reqwest::Client) -> anyhow::Result<usize> {
     let _ = (
         client,
@@ -224,7 +225,9 @@ pub async fn refresh_now(client: &reqwest::Client) -> anyhow::Result<usize> {
         parse_openrouter_models as fn(&serde_json::Value) -> HashMap<String, ModelCost>,
         parse_litellm_models as fn(&serde_json::Value) -> HashMap<String, ModelCost>,
     );
-    anyhow::bail!("Live model pricing network refresh is disabled in destinationworks air-gapped build")
+    anyhow::bail!(
+        "Live model pricing network refresh is disabled in destinationworks air-gapped build"
+    )
 }
 
 /// Disabled in the destinationworks air-gapped build (no network tasks spawned).
