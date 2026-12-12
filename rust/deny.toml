@@ -22,6 +22,11 @@ ignore = [
     # The fix is 5.1, which needs ed25519-dalek 3: drop this entry with that upgrade, and
     # never ship a nightly build or that cfg while it stands.
     "RUSTSEC-2026-0620", # curve25519-dalek AVX-512 backend, not compiled (stable, no backend cfg)
+    # Fork only: ecdsa 0.17.0 is yanked (0.17.1 is the compatible fix, a lock-only bump). The
+    # bump changes rust/Cargo.lock, which the upstream copyright owner's third-party-notices
+    # approval (legal/third-party-notices-approval.toml) is bound to by digest; a fork cannot
+    # produce that approval. Drop this entry when upstream bumps ecdsa.
+    { crate = "ecdsa@0.17.0", reason = "yanked; lock bump blocked by the upstream notices approval digest" },
 
 ]
 
