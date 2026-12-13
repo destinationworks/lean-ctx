@@ -771,7 +771,6 @@ mod tests {
     #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     #[serial_test::serial]
-    #[cfg_attr(windows, ignore)]
     fn worker_counts_only_background_failures_and_as_commands() {
         use lean_ctx::core::telemetry_v2::ErrorCategory;
         // The daily error counters are process-global: any parallel test whose
