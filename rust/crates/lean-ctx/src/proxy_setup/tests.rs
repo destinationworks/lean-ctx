@@ -97,6 +97,12 @@ pub(super) fn claude_dir_overridden() -> bool {
     std::env::var("CLAUDE_CONFIG_DIR").is_ok_and(|v| !v.trim().is_empty())
 }
 
+/// Pins the shell's `ANTHROPIC_BASE_URL` (#2280) for one test; empty means
+/// unset. The caller holds `test_env_lock`.
+fn shell_base_url(value: &str) -> lean_ctx::test_env::VarGuard {
+    lean_ctx::test_env::VarGuard::set("ANTHROPIC_BASE_URL", value)
+}
+
 fn write_claude_settings(home: &Path, json: &str) -> std::path::PathBuf {
     let dir = home.join(".claude");
     std::fs::create_dir_all(&dir).unwrap();
@@ -204,9 +210,11 @@ fn uninstall_keeps_a_foreign_local_gateway() {
 /// port so `is_proxy_reachable` passes, exercising the full production path.
 #[test]
 fn install_redirects_claude_when_api_key_present() {
+    let _lock = lean_ctx::core::data_dir::test_env_lock();
     if claude_dir_overridden() {
         return;
     }
+    let _shell = shell_base_url("");
     let home = tempfile::tempdir().unwrap();
     // API-key mode declared in settings.json → deterministic regardless of env.
     write_claude_settings(home.path(), r#"{"env": {"ANTHROPIC_API_KEY": "sk-test"}}"#);
@@ -238,6 +246,7 @@ fn shell_export_omits_anthropic_without_key() {
     if env_provides_anthropic_key() || claude_dir_overridden() {
         return;
     }
+    let _shell = shell_base_url("");
     // #1685: the OpenAI line now depends on Codex's auth mode, so pin it —
     // otherwise this test's OpenAI assertion would track the developer's login.
     let _codex = pin_codex_home(CODEX_AUTH_API_KEY);
@@ -786,9 +795,11 @@ fn auth_is_chatgpt_detects_login_mode() {
 /// Shell export: API-key mode includes the ANTHROPIC export (symmetry check).
 #[test]
 fn shell_export_includes_anthropic_with_key() {
+    let _lock = lean_ctx::core::data_dir::test_env_lock();
     if claude_dir_overridden() {
         return;
     }
+    let _shell = shell_base_url("");
     let home = tempfile::tempdir().unwrap();
     let legacy = "export ANTHROPIC_BASE_URL=\"http://127.0.0.1:4444\"";
     std::fs::write(home.path().join(".zshrc"), format!("# user rc\n{legacy}\n")).unwrap();
@@ -806,6 +817,94 @@ fn shell_export_includes_anthropic_with_key() {
         )),
         "API-key mode must export ANTHROPIC_BASE_URL"
     );
+}
+
+/// #2280: a gateway exported in the shell is as much the user's as one in
+/// settings.json; setup must not write the proxy redirect over it.
+#[test]
+fn install_keeps_a_shell_exported_gateway() {
+    let _lock = lean_ctx::core::data_dir::test_env_lock();
+    if claude_dir_overridden() {
+        return;
+    }
+    let _shell = shell_base_url("https://gateway.example.test/anthropic/");
+    let home = tempfile::tempdir().unwrap();
+    let settings =
+        write_claude_settings(home.path(), r#"{"env": {"ANTHROPIC_API_KEY": "sk-test"}}"#);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    install_claude_env_inner(home.path(), port, true, false);
+
+    let doc: serde_json::Value =
+        lean_ctx::core::jsonc::parse_jsonc(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert!(
+        doc.get("env")
+            .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+            .is_none(),
+        "a shell-exported gateway must not be shadowed by the proxy redirect: {doc}"
+    );
+}
+
+/// #2280: the RC block is sourced after the user's own export, so with a
+/// shell gateway it omits the Anthropic line and says why.
+#[test]
+fn shell_export_omits_anthropic_with_a_shell_gateway() {
+    let _lock = lean_ctx::core::data_dir::test_env_lock();
+    if claude_dir_overridden() {
+        return;
+    }
+    let _shell = shell_base_url("https://gateway.example.test/anthropic");
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(".zshrc"), "# user rc\n").unwrap();
+    write_claude_settings(home.path(), r#"{"env": {"ANTHROPIC_API_KEY": "sk-test"}}"#);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    install_shell_exports(home.path(), port, true, false);
+
+    let rc = std::fs::read_to_string(home.path().join(".zshrc")).unwrap();
+    let managed = rc.split(PROXY_ENV_START).nth(1).unwrap();
+    assert!(!managed.contains("export ANTHROPIC_BASE_URL="), "{rc}");
+    assert!(managed.contains(ANTHROPIC_CUSTOM_NOTE), "{rc}");
+
+    // --force routes it through the proxy after all.
+    install_shell_exports(home.path(), port, true, true);
+    let rc = std::fs::read_to_string(home.path().join(".zshrc")).unwrap();
+    assert!(
+        rc.contains(&format!(
+            "export ANTHROPIC_BASE_URL=\"http://127.0.0.1:{port}\""
+        )),
+        "{rc}"
+    );
+}
+
+/// #2280: only a foreign endpoint counts; the lean-ctx proxy itself, set by
+/// an earlier setup, and a blank value do not.
+#[test]
+fn shell_endpoint_ignores_the_proxy_itself() {
+    let _lock = lean_ctx::core::data_dir::test_env_lock();
+    let proxy = format!(
+        "http://127.0.0.1:{}",
+        lean_ctx::core::proxy_endpoint::default_port()
+    );
+    for (value, expected) in [
+        ("", None),
+        ("  ", None),
+        (proxy.as_str(), None),
+        (
+            "https://gateway.example.test/v1/",
+            Some("https://gateway.example.test/v1"),
+        ),
+        ("http://127.0.0.1:9", Some("http://127.0.0.1:9")),
+    ] {
+        let _shell = shell_base_url(value);
+        assert_eq!(
+            shell_anthropic_endpoint().as_deref(),
+            expected,
+            "ANTHROPIC_BASE_URL={value:?}"
+        );
+    }
 }
 
 fn read_pi_models(agent_dir: &Path) -> serde_json::Value {
@@ -1422,5 +1521,50 @@ fn commandcode_omitted_note_mentions_cmd_login() {
     assert!(
         COMMANDCODE_OMITTED_NOTE.contains("cmd login"),
         "binary is cmd, not commandcode: {COMMANDCODE_OMITTED_NOTE}"
+    );
+}
+
+/// N1 `security.require_proxy`: only an agent whose routing can be confirmed
+/// counts as routed, and a base-URL variable pointing elsewhere overrides
+/// what its config file says.
+#[test]
+fn require_proxy_probe_never_confirms_what_it_cannot_see() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(!agent_routed(home.path(), "cursor", |_| None));
+    assert!(!agent_routed(home.path(), "unknown", |_| None));
+    assert!(!agent_routed(home.path(), "claude-code", |name| {
+        (name == "ANTHROPIC_BASE_URL").then(|| "https://api.anthropic.com".to_string())
+    }));
+    assert!(!agent_routed(home.path(), "codex", |name| {
+        (name == "OPENAI_BASE_URL").then(|| "https://api.openai.com/v1".to_string())
+    }));
+    assert_eq!(routable_agent("claude-code").map(|r| r.0), Some("claude"));
+    assert_eq!(routable_agent("codex").map(|r| r.0), Some("codex"));
+    assert_eq!(routable_agent("grok").map(|r| r.0), Some("grok"));
+}
+
+/// The require_proxy probe caches the routed hosts by the stamps of the
+/// files they come from: a config that appears or changes is a new stamp,
+/// and the cached answer always equals a fresh read.
+#[test]
+fn the_routed_hosts_cache_follows_the_config_files() {
+    let home = tempfile::tempdir().unwrap();
+    let files = routing_files(home.path());
+    assert!(files.contains(&home.path().join(".grok/config.toml")));
+    let before = stamps(&files);
+    assert_eq!(
+        cached_routed_hosts(home.path()),
+        egress_routed_hosts(home.path())
+    );
+    std::fs::create_dir_all(home.path().join(".grok")).unwrap();
+    std::fs::write(
+        home.path().join(".grok/config.toml"),
+        "[model]\nbase_url = \"http://127.0.0.1:4444/v1\"\n",
+    )
+    .unwrap();
+    assert_ne!(stamps(&files), before, "a new config is a new stamp");
+    assert_eq!(
+        cached_routed_hosts(home.path()),
+        egress_routed_hosts(home.path())
     );
 }

@@ -210,6 +210,7 @@ mod tests {
         serde_json::from_str(&body).unwrap()
     }
 
+    #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     fn the_environment_opt_outs_turn_the_status_off_like_the_sender() {
         let _data = lean_ctx::core::data_dir::isolated_data_dir();
@@ -226,6 +227,7 @@ mod tests {
         }
     }
 
+    #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     fn the_preview_is_the_batch_the_sender_would_send_with_the_id_masked() {
         let _data = lean_ctx::core::data_dir::isolated_data_dir();

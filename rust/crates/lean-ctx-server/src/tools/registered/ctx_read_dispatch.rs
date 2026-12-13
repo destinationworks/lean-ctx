@@ -13,8 +13,12 @@ impl McpTool for CtxReadTool {
 
     fn produces_machine_readable(&self, args: Option<&Map<String, Value>>) -> bool {
         // The explicit Engine view is a byte-exact payload, even when it is text.
-        // Security and final turn-budget enforcement still run in the pipeline.
+        // So is a raw read (#1316): consumers compare it with the disk bytes,
+        // so no tip, nudge, footer or hint may ride on it, and it consumes no
+        // once-per-session slot. Security and final turn-budget enforcement
+        // still run in the pipeline.
         crate::server::native_receipts::requested("ctx_read", args)
+            || args.is_some_and(raw_requested)
     }
 
     fn tool_def(&self) -> Tool {
@@ -67,9 +71,7 @@ impl McpTool for CtxReadTool {
         // prefix). When exactly one file fits and the jail admits it, read it
         // and say so instead of failing. Byte-exact reads (the engine view,
         // `raw`) never substitute: their output must be the file and nothing else.
-        let byte_exact = engine_interface_v1
-            || get_str(args, "mode").as_deref() == Some("raw")
-            || args.get("raw").and_then(Value::as_bool) == Some(true);
+        let byte_exact = engine_interface_v1 || raw_requested(args);
         let (path, substituted) = match (!byte_exact)
             .then(|| {
                 lean_ctx::core::path_suggest::unambiguous_match_in(
@@ -124,7 +126,7 @@ impl McpTool for CtxReadTool {
             if let Some(requested) = &substituted {
                 output.text = format!(
                     "{}\n[lean-ctx: {requested} does not exist — read {path} instead]",
-                    output.text.trim_end_matches('\n')
+                    output.text.trim_end_matches('\n'),
                 );
             }
             if let Some(note) = &symbol_note {
@@ -198,4 +200,10 @@ fn symbol_request(
     }
     rewritten.insert("mode".into(), Value::String(mode));
     Ok((rewritten, note))
+}
+
+/// `raw: true` or `mode: "raw"`: the caller asked for the file's bytes.
+fn raw_requested(args: &Map<String, Value>) -> bool {
+    get_str(args, "mode").as_deref() == Some("raw")
+        || args.get("raw").and_then(Value::as_bool) == Some(true)
 }

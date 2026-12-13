@@ -102,6 +102,10 @@ pub fn refresh_installed_hooks() {
     let Some(home) = lean_ctx::core::home::resolve_home_dir() else {
         return;
     };
+    // A `cargo test` binary must never become the real account's hook (#2232).
+    if refuses_transient_hook_binary(&home) {
+        return;
+    }
     // A newer lean-ctx wrote this setup (an update replaced the binary under a
     // still-running server or daemon): its setup stands.
     if let Some(newer) = setup_writer::newer_writer() {
@@ -126,6 +130,25 @@ pub fn refresh_installed_hooks() {
 /// artifacts are installed for it (global only). Used for coverage reporting.
 pub fn installed_hook_mode(agent: &str, home: &std::path::Path) -> Option<HookMode> {
     hooks_installed_for(agent, home).then(|| recommend_hook_mode(agent))
+}
+
+/// True when LeanCTX installs tool hooks into `agent` (not only MCP, rules or
+/// a plugin): the agents `hooks_installed_for` can find.
+pub fn has_tool_hooks(agent: &str) -> bool {
+    matches!(
+        agent,
+        "claude"
+            | "codebuddy"
+            | "cursor"
+            | "gemini"
+            | "codex"
+            | "windsurf"
+            | "copilot"
+            | "qoder"
+            | "qodercli"
+            | "kiro"
+            | "cline"
+    )
 }
 
 /// True when `agent` already has lean-ctx hook artifacts on disk (global only).
@@ -164,6 +187,8 @@ fn hooks_installed_for(agent: &str, home: &std::path::Path) -> bool {
                 || file_contains_lean_ctx(&home.join(".github/hooks/hooks.json"))
         }
         "qoder" | "qodercli" => file_contains_lean_ctx(&home.join(".qoder/settings.json")),
+        "kiro" => agents::kiro_cline_hooks::kiro_hook_installed(home),
+        "cline" => agents::kiro_cline_hooks::cline_hook_installed(home),
         _ => false,
     }
 }
@@ -263,6 +288,15 @@ fn resolve_hook_command_binary() -> String {
     resolve_binary_path()
 }
 
+/// True (and logged) when the hook binary this process would write is a
+/// transient cargo artifact and `home` is the real account home (#2232).
+pub(crate) fn refuses_transient_hook_binary(home: &std::path::Path) -> bool {
+    lean_ctx::core::portable_binary::refuses_transient_binary_for_home(
+        &resolve_hook_command_binary(),
+        home,
+    )
+}
+
 fn resolve_binary_path_for_bash() -> String {
     if let Some(portable) = lean_ctx::core::portable_binary::hook_binary_override() {
         return portable;
@@ -279,6 +313,135 @@ fn resolve_binary_path_for_bash() -> String {
 pub(crate) fn shell_quoted_binary(binary: &str) -> String {
     let escaped = binary.replace('"', "\\\"").replace('`', "\\`");
     format!("\"{escaped}\"")
+}
+
+/// The binary token of a shell-executed hook command: double-quoted (as
+/// `shell_quoted_binary`) when it contains whitespace or a shell
+/// metacharacter, verbatim otherwise. An npm install under
+/// `C:/Users/…/AppData/Local/Author Software/…` or a home like
+/// `/Users/First Last` would otherwise be split at the space and the host
+/// would try to run `C:/Users/…/Author`. Plain paths stay byte-identical, so
+/// existing configs are not rewritten.
+pub fn hook_binary_token(binary: &str) -> String {
+    let already_quoted = binary.len() >= 2 && binary.starts_with('"') && binary.ends_with('"');
+    let needs_quotes = binary.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '&' | '(' | ')' | ';' | '|' | '<' | '>' | '\'' | '"' | '`'
+            )
+    });
+    if needs_quotes && !already_quoted {
+        shell_quoted_binary(binary)
+    } else {
+        binary.to_string()
+    }
+}
+
+/// `<binary> hook <action>` for a shell-executed hook command, with the
+/// binary quoted when needed ([`hook_binary_token`]).
+pub fn hook_shell_command(binary: &str, action: &str) -> String {
+    format!("{} hook {action}", hook_binary_token(binary))
+}
+
+/// A Claude Code command-hook object for the shell command line `command`.
+///
+/// On Windows Claude Code runs a shell-form hook in Git Bash, or in
+/// PowerShell when Git Bash is not installed. PowerShell prints a quoted
+/// program path instead of running it, and an unquoted path with a space is
+/// split, so neither form works there for a binary whose path holds a space.
+/// For such a (quoted) binary the hook uses exec form instead:
+/// `command` is the executable and `args` its argument vector, spawned
+/// without a shell. Every other command, and every command elsewhere, keeps
+/// the shell form unchanged.
+pub fn claude_command_hook(command: &str) -> serde_json::Value {
+    claude_command_hook_for(command, cfg!(windows))
+}
+
+pub(crate) fn claude_command_hook_for(command: &str, windows: bool) -> serde_json::Value {
+    if windows
+        && let Some((program, rest)) = split_quoted_program(command)
+        && !program.contains(['$', '%'])
+    {
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        return serde_json::json!({ "type": "command", "command": program, "args": args });
+    }
+    serde_json::json!({ "type": "command", "command": command })
+}
+
+/// Splits `"<program>" <rest>` (as written by [`shell_quoted_binary`]) into
+/// the unescaped program and the rest of the line.
+fn split_quoted_program(command: &str) -> Option<(String, &str)> {
+    let rest = command.strip_prefix('"')?;
+    let mut program = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some((_, next @ ('"' | '`'))) => program.push(next),
+                Some((_, next)) => {
+                    program.push('\\');
+                    program.push(next);
+                }
+                None => program.push('\\'),
+            },
+            '"' => return Some((program, &rest[i + 1..])),
+            _ => program.push(c),
+        }
+    }
+    None
+}
+
+/// True for a lean-ctx hook command whose binary path holds whitespace but is
+/// not quoted (`C:/…/Author Software/…/lean-ctx.exe hook observe`): the host
+/// shell splits it at the space and the hook never runs. Written by
+/// installers before 3.12.3; `init`/`update`/`doctor --fix` replace it.
+pub fn is_split_hook_command(command: &str) -> bool {
+    let command = command.trim_start();
+    if command.starts_with(['"', '\'']) {
+        return false;
+    }
+    let Some((program, _)) = command.split_once(" hook ") else {
+        return false;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    program.chars().any(char::is_whitespace)
+        && (name.eq_ignore_ascii_case("lean-ctx") || name.eq_ignore_ascii_case("lean-ctx.exe"))
+}
+
+/// True when any `command` string in the JSON document `content` is a split
+/// lean-ctx hook command ([`is_split_hook_command`]).
+pub fn content_has_split_hook_command(content: &str) -> bool {
+    fn walk(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(object) => {
+                object
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(is_split_hook_command)
+                    || object.values().any(walk)
+            }
+            serde_json::Value::Array(array) => array.iter().any(walk),
+            _ => false,
+        }
+    }
+    lean_ctx::core::jsonc::parse_jsonc(content).is_ok_and(|value| walk(&value))
+}
+
+/// The command line a host hook entry runs: the `command` string for shell
+/// form, or `"<command>" <args…>` for exec form (`args` present). `None`
+/// when the entry has no string `command`.
+pub fn hook_command_line(hook: &serde_json::Value) -> Option<String> {
+    let command = hook.get("command")?.as_str()?;
+    let Some(args) = hook.get("args").and_then(serde_json::Value::as_array) else {
+        return Some(command.to_string());
+    };
+    let mut line = shell_quoted_binary(command);
+    for arg in args {
+        line.push(' ');
+        line.push_str(arg.as_str()?);
+    }
+    Some(line)
 }
 
 /// #719: true when an existing generated wrapper references a portable binary
@@ -381,7 +544,7 @@ pub fn normalize_tool_path(path: &str) -> String {
 }
 
 pub fn generate_rewrite_script(binary: &str) -> String {
-    let case_pattern = lean_ctx::rewrite_registry::bash_case_pattern();
+    let case_pattern = lean_ctx_ext::rewrite_registry::bash_case_pattern();
     // #719: assignment + rewritten command carry the binary quoted, so
     // portable `$HOME/…` overrides expand at exec time and paths with spaces
     // survive word splitting.
@@ -427,7 +590,7 @@ esac
 }
 
 pub fn generate_compact_rewrite_script(binary: &str) -> String {
-    let case_pattern = lean_ctx::rewrite_registry::bash_case_pattern();
+    let case_pattern = lean_ctx_ext::rewrite_registry::bash_case_pattern();
     let quoted_binary = shell_quoted_binary(binary);
     format!(
         r#"#!/usr/bin/env bash
@@ -899,7 +1062,11 @@ pub fn install_agent_hook_with_mode(agent: &str, global: bool, mode: HookMode) {
                 install_windsurf_hooks_replace(&home);
             }
         }
-        "cline" | "roo" => install_cline_rules(global),
+        "cline" => {
+            install_cline_rules(global);
+            agents::install_cline_runtime_hook(&home);
+        }
+        "roo" => install_cline_rules(global),
         "copilot" | "vscode" => install_copilot_hook(global),
         // VS Code Insiders needs no hook install of its own: the MCP entry in
         // its separate `Code - Insiders/User/mcp.json` is written by the
@@ -914,7 +1081,16 @@ pub fn install_agent_hook_with_mode(agent: &str, global: bool, mode: HookMode) {
         // which honours the `servers` / `mcpServers` root the user already has
         // — `install_mcp_json_agent` would hardcode `mcpServers` and could add
         // a competing second root.
-        "vscode-insiders" | "commandcode" | "codewhale" | "omp" => {}
+        // Muse Code (#2198) is MCP-only for the same reason class: its
+        // PreToolUse output schema is closed (our generic outputs carry keys it
+        // rejects), `permissionDecision: "allow"` never skips its approval, and
+        // a `lean-ctx -c` rewrite would be re-approved as a new wrapper command
+        // — adding prompts. Its settings.json MCP entry (canonical or legacy
+        // root, plus the mandatory `schema_version`) is written by the
+        // editor-registry `MuseSettings` writer via `configure_agent_mcp`.
+        // Goose has no hooks LeanCTX drives; its `extensions` entry is the
+        // editor-registry writer's.
+        "vscode-insiders" | "commandcode" | "codewhale" | "muse" | "omp" | "goose" => {}
         "pi" => install_pi_hook_with_mode(global, mode),
         "qoder" | "qodercli" => install_qoder_hook_with_mode(mode),
         "qoderwork" => install_mcp_json_agent(
@@ -979,10 +1155,10 @@ pub fn install_agent_hook_with_mode(agent: &str, global: bool, mode: HookMode) {
             eprintln!("Unknown agent: {agent}");
             eprintln!("  Supported: aider, amazonq, amp, antigravity, antigravity-cli, augment,");
             eprintln!(
-                "    claude, cline, codebuddy, codewhale, codex, commandcode, continue, copilot, crush, cursor, emacs, gemini, grok,"
+                "    claude, cline, codebuddy, codewhale, codex, commandcode, continue, copilot, crush, cursor, emacs, gemini, goose, grok,"
             );
             eprintln!(
-                "    grok-build, hermes, jetbrains, kiro, neovim, omp, openclaw, opencode, pi, qoder,"
+                "    grok-build, hermes, jetbrains, kiro, muse, neovim, omp, openclaw, opencode, pi, qoder,"
             );
             eprintln!(
                 "    qodercli, qoderwork, qwen, roo, sublime, trae, verdent, vibe, vscode, windsurf, zed"
@@ -1072,6 +1248,10 @@ pub fn install_agent_runtime_hook_with_mode(agent: &str, global: bool, mode: Hoo
         }
         "copilot" | "vscode" => install_copilot_runtime_hook(global),
         "qoder" | "qodercli" => install_qoder_runtime_hook_with_mode(mode),
+        // Kiro and Cline enforcement hooks live in the home directory only;
+        // their MCP entry and steering/rules stay with setup.
+        "kiro" => agents::install_kiro_runtime_hook(&home),
+        "cline" => agents::install_cline_runtime_hook(&home),
 
         // Pi's global setup installs the runtime package/config but deliberately
         // skips its project-local AGENTS.md when global=true.

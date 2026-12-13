@@ -4,7 +4,9 @@
 
 #[allow(clippy::wildcard_imports)]
 use crate::doctor::common::*;
-use crate::doctor::{BOLD, DIM, GREEN, Outcome, RED, RST, WHITE, YELLOW};
+use crate::doctor::{
+    Advice, BOLD, DIM, FixAction, GREEN, Outcome, RED, RST, Severity, WHITE, YELLOW,
+};
 use std::net::TcpListener;
 
 /// Cognition v2 activation: how many science-backed subsystems have actually
@@ -585,7 +587,7 @@ pub(crate) fn session_state_outcome() -> Outcome {
         // open project roots claimed "no active session" and looked broken).
         // Surface the recent sessions with their roots instead of denying
         // their existence.
-        None => match &recent_sessions_line(chrono::Utc::now()) {
+        None => match &recent_sessions_line(lean_ctx_time::UtcDateTime::now()) {
             Some(line) => Outcome {
                 ok: true,
                 line: format!(
@@ -605,13 +607,13 @@ pub(crate) fn session_state_outcome() -> Outcome {
 /// Renders "recent: root1 (2h ago), root2 (5m ago)" for the newest sessions
 /// across ALL workspaces (multi-window setups, GH #694). `None` when no
 /// session exists at all.
-fn recent_sessions_line(now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+fn recent_sessions_line(now: lean_ctx_time::UtcDateTime) -> Option<String> {
     format_recent_sessions(lean_ctx::core::session::SessionState::list_sessions(), now)
 }
 
 pub(crate) fn format_recent_sessions(
     sessions: Vec<lean_ctx::core::session::SessionSummary>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: lean_ctx_time::UtcDateTime,
 ) -> Option<String> {
     let mut seen_roots = std::collections::HashSet::new();
     let mut parts = Vec::new();
@@ -640,7 +642,7 @@ pub(crate) fn format_recent_sessions(
     }
 }
 
-pub(crate) fn humanize_age(age: chrono::Duration) -> String {
+pub(crate) fn humanize_age(age: lean_ctx_time::Duration) -> String {
     let mins = age.num_minutes();
     if mins < 1 {
         "just now".to_string()
@@ -707,22 +709,24 @@ pub(crate) fn docker_env_outcomes() -> Vec<Outcome> {
     outcomes
 }
 
-/// Hive filter packs, shown only on an enrolled instance. A refused bundle
+/// Cloud filter packs, shown only on an enrolled instance. A refused bundle
 /// (a pack not as signed, malformed, over the rule limit) is a warning,
 /// never a failure: local work goes on under the last verified bundle.
 /// Local files only — no network.
-pub(crate) fn hive_policy_outcome() -> Option<Outcome> {
-    use lean_ctx_hive::{policy, state::HiveStore};
-    let store = HiveStore::open().ok()?;
+pub(crate) fn cloud_policy_outcome() -> Option<Outcome> {
+    use lean_ctx_cloud::{policy, state::CloudStore};
+    let store = CloudStore::open().ok()?;
     store.instance().ok().flatten()?;
     let state = policy::load_state(store.data_dir());
     let line = match (&state.last_refusal, state.filter_packs.len()) {
         (Some(refusal), _) => format!(
-            "{BOLD}Hive policy{RST}     {YELLOW}bundle refused: {refusal}{RST}  {DIM}(the last verified bundle stays; see lean-ctx hive status){RST}"
+            "{BOLD}Cloud policy{RST}     {YELLOW}bundle refused: {refusal}{RST}  {DIM}(the last verified bundle stays; see lean-ctx cloud status){RST}"
         ),
-        (None, 0) => format!("{BOLD}Hive policy{RST}     {DIM}no filter packs from Hive{RST}"),
+        (None, 0) => {
+            format!("{BOLD}Cloud policy{RST}     {DIM}no filter packs from the Cloud{RST}")
+        }
         (None, packs) => {
-            format!("{BOLD}Hive policy{RST}     {GREEN}{packs} filter pack(s) verified{RST}")
+            format!("{BOLD}Cloud policy{RST}     {GREEN}{packs} filter pack(s) verified{RST}")
         }
     };
     Some(Outcome { ok: true, line })
@@ -741,15 +745,76 @@ pub(crate) fn claude_mod_outcome() -> Option<Outcome> {
     let versions = claude_mod::cached_versions(&claude_dir);
     let want = claude_mod::mod_version();
     let line = if versions.contains(&claude_mod::cache_dir_name(&want)) {
-        format!("{BOLD}Claude Code mod{RST}  {GREEN}installed ({want}){RST}")
+        let hint = if claude_mod_front_loads_under_governor(&claude_dir) {
+            format!(
+                "  {YELLOW}enabled under governor-mcp: front-loads lean-ctx tool schemas{RST}  {DIM}(run: claude plugin disable {} --scope user){RST}",
+                claude_mod::PLUGIN_ID
+            )
+        } else {
+            String::new()
+        };
+        format!("{BOLD}Claude Code mod{RST}  {GREEN}installed ({want}){RST}{hint}")
     } else if let Some(old) = versions.last() {
         format!(
             "{BOLD}Claude Code mod{RST}  {YELLOW}{old} — this instance ships {want}{RST}  {DIM}(run: lean-ctx claude-mod install){RST}"
         )
     } else {
         format!(
-            "{BOLD}Claude Code mod{RST}  {DIM}not installed — optional: wake-not-poll, Bash shaping, /leanctx (run: lean-ctx claude-mod install){RST}"
+            "{BOLD}Claude Code mod{RST}  {DIM}not installed — optional: cockpit, /leanctx, wake-not-poll, Code Mode (run: lean-ctx claude-mod install){RST}"
         )
+    };
+    Some(Outcome { ok: true, line })
+}
+
+/// governor-mcp keeps lean-ctx tool schemas deferred; the mod, when enabled in
+/// the user's Claude settings (user scope, so the hint names `--scope user`),
+/// front-loads them again. Silent once the governor marker stands: a plugin
+/// enabled after `init --mode governor-mcp` disabled it is the user's choice.
+/// File-only.
+fn claude_mod_front_loads_under_governor(claude_dir: &std::path::Path) -> bool {
+    use lean_ctx_hooks::hooks::agents::{claude_governor, claude_mod};
+    let governor_mcp = lean_ctx::core::home::resolve_home_dir()
+        .and_then(|h| claude_governor::installed_arm(&h))
+        == Some(claude_governor::GovernorArm::McpDeferred);
+    let chosen = claude_mod::governor_disabled_marker().is_ok_and(|m| m.exists());
+    governor_mcp
+        && !chosen
+        && std::fs::read_to_string(claude_dir.join("settings.json"))
+            .is_ok_and(|text| core_plugin_enabled(&text))
+}
+
+/// Whether Claude settings text (JSONC, as Claude Code accepts it) enables
+/// the core plugin.
+pub(crate) fn core_plugin_enabled(settings: &str) -> bool {
+    lean_ctx::core::jsonc::parse_jsonc(settings).is_ok_and(|doc| {
+        doc.get("enabledPlugins")
+            .and_then(|p| p.get(lean_ctx_hooks::hooks::agents::claude_mod::PLUGIN_ID))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    })
+}
+
+/// Claude Code's Code Mode next to lean-ctx: shown once the mod is installed,
+/// informational only. Names the one thing `lean-ctx claude-mod code-mode`
+/// cannot fix itself. File-only — no `claude` spawn.
+pub(crate) fn claude_code_mode_outcome() -> Option<Outcome> {
+    use lean_ctx_hooks::hooks::agents::claude_mod::{self, CodeModeReadiness};
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?;
+    if claude_mod::cached_versions(&claude_dir).is_empty() {
+        return None;
+    }
+    let line = match claude_mod::code_mode_readiness(&claude_dir) {
+        CodeModeReadiness::Ready => format!(
+            "{BOLD}Code Mode{RST}        {GREEN}ready{RST}  {DIM}(run: lean-ctx claude-mod code-mode){RST}"
+        ),
+        CodeModeReadiness::Gateway(reason) => {
+            format!("{BOLD}Code Mode{RST}        {YELLOW}unavailable: {reason}{RST}")
+        }
+        CodeModeReadiness::StaleHooks => format!(
+            "{BOLD}Code Mode{RST}        {YELLOW}lean-ctx hooks predate Code Mode; a hook failure would refuse tool calls{RST}  {DIM}(run: lean-ctx init --agent claude){RST}"
+        ),
     };
     Some(Outcome { ok: true, line })
 }
@@ -1106,44 +1171,80 @@ pub(crate) fn mcp_server_cwd_outcome() -> Outcome {
 }
 
 /// GH #1470: Detect version skew between CLI binary and installed agent-bridge
-/// packages (pi-lean-ctx, Cursor extension, CodeBuddy extension).
-pub(crate) fn version_skew_outcomes() -> Vec<Outcome> {
+/// packages (pi-lean-ctx, Cursor extension, CodeBuddy extension). A skewed
+/// bridge carries [`Advice`] (rc4-220).
+pub(crate) fn version_skew_outcomes() -> Vec<(Outcome, Option<Advice>)> {
     let cli_version = env!("CARGO_PKG_VERSION");
     let mut results = Vec::new();
 
     // 1) pi-lean-ctx npm package version
     if let Some(pi_ver) = detect_pi_lean_ctx_version() {
-        let ok = versions_compatible(cli_version, &pi_ver);
-        let status = if ok {
-            format!("{GREEN}{pi_ver}{RST}")
-        } else {
-            format!(
-                "{RED}{pi_ver} (CLI is {cli_version}){RST}  {DIM}update: pi install npm:pi-lean-ctx@latest{RST}"
-            )
-        };
-        results.push(Outcome {
-            ok,
-            line: format!("{BOLD}Bridge version: pi-lean-ctx{RST}  {status}"),
-        });
+        results.push(bridge_version_outcome(Bridge::Pi, &pi_ver, cli_version));
     }
 
     // 2) Cursor extension version (from package.json in known paths)
     if let Some(ext_ver) = detect_cursor_extension_version() {
-        let ok = versions_compatible(cli_version, &ext_ver);
-        let status = if ok {
-            format!("{GREEN}{ext_ver}{RST}")
-        } else {
-            format!(
-                "{RED}{ext_ver} (CLI is {cli_version}){RST}  {DIM}update the lean-ctx extension in Cursor{RST}"
-            )
-        };
-        results.push(Outcome {
-            ok,
-            line: format!("{BOLD}Bridge version: Cursor extension{RST}  {status}"),
-        });
+        results.push(bridge_version_outcome(
+            Bridge::Cursor,
+            &ext_ver,
+            cli_version,
+        ));
     }
 
     results
+}
+
+/// An agent bridge whose version doctor compares with the CLI's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bridge {
+    Pi,
+    Cursor,
+}
+
+/// The bridge version line, with [`Advice`] when the bridge is out of step
+/// with the CLI. Pure, so the texts are covered without the bridge installed.
+pub(crate) fn bridge_version_outcome(
+    bridge: Bridge,
+    bridge_version: &str,
+    cli_version: &str,
+) -> (Outcome, Option<Advice>) {
+    let name = match bridge {
+        Bridge::Pi => "pi-lean-ctx",
+        Bridge::Cursor => "Cursor extension",
+    };
+    // The Cursor extension has its own version line (0.x) and declares no CLI
+    // range, so there is nothing to compare: its version is shown, never a skew
+    // (bd !693). pi-lean-ctx is released with the CLI and must match it.
+    if bridge == Bridge::Cursor || versions_compatible(cli_version, bridge_version) {
+        let outcome = Outcome {
+            ok: true,
+            line: format!("{BOLD}Bridge version: {name}{RST}  {GREEN}{bridge_version}{RST}"),
+        };
+        return (outcome, None);
+    }
+    // only pi-lean-ctx can be out of step
+    let advice = Advice {
+        id: "bridge_version_pi",
+        title: "pi-lean-ctx is out of date".to_string(),
+        severity: Severity::Warning,
+        detail: format!(
+            "pi uses pi-lean-ctx {bridge_version}, but this computer runs lean-ctx \
+                 {cli_version}, so pi may miss tools or send requests lean-ctx no longer reads."
+        ),
+        actions: vec![FixAction {
+            label: "Update pi-lean-ctx".to_string(),
+            changes: "pi installs the newest pi-lean-ctx; restart pi afterwards.".to_string(),
+            commands: vec!["pi install npm:pi-lean-ctx@latest".to_string()],
+        }],
+    };
+    let outcome = Outcome {
+        ok: false,
+        line: format!(
+            "{BOLD}Bridge version: {name}{RST}  {RED}{}{RST}  {DIM}({bridge_version}, CLI is {cli_version}){RST}",
+            advice.title
+        ),
+    };
+    (outcome, Some(advice))
 }
 
 /// Two versions are "compatible" if their major.minor match.
@@ -1218,28 +1319,106 @@ fn detect_cursor_extension_version() -> Option<String> {
         return None;
     }
 
+    // Cursor keeps old extension directories after an update and read_dir has
+    // no order: the highest version is the one Cursor runs (bd !693).
     let entries = std::fs::read_dir(&ext_dir).ok()?;
-    for entry in entries.flatten() {
+    let versions = entries.flatten().filter_map(|entry| {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.contains("lean-ctx") || name_str.contains("leanctx") {
-            let pkg_json = entry.path().join("package.json");
-            if let Ok(content) = std::fs::read_to_string(&pkg_json) {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if let Some(ver) = json.get("version").and_then(|v| v.as_str()) {
-                        return Some(ver.to_string());
-                    }
-                }
-            }
+        if !(name_str.contains("lean-ctx") || name_str.contains("leanctx")) {
+            return None;
         }
-    }
+        let content = std::fs::read_to_string(entry.path().join("package.json")).ok()?;
+        let json = serde_json::from_str::<serde_json::Value>(&content).ok()?;
+        json.get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    });
+    highest_version(versions)
+}
 
-    None
+/// The highest of dotted versions in SemVer order: the core number by number
+/// ("0.10.0" above "0.9.3", "0.5" as "0.5.0"; a part that is not a number counts
+/// as 0), a pre-release below its release ("0.5.0-rc.1" below "0.5.0") and
+/// pre-releases by their dot-separated identifiers ("rc.2" above "rc.1", a
+/// numeric one below a named one); build metadata after "+" is ignored.
+fn highest_version(versions: impl IntoIterator<Item = String>) -> Option<String> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Ident {
+        Num(u64),
+        Name(String),
+    }
+    let key = |v: &str| -> ([u64; 3], bool, Vec<Ident>) {
+        let v = v.split('+').next().unwrap_or(v);
+        let (core, pre) = v.split_once('-').map_or((v, None), |(c, p)| (c, Some(p)));
+        let mut numbers = [0; 3];
+        for (slot, part) in numbers.iter_mut().zip(core.split('.')) {
+            *slot = part.parse().unwrap_or(0);
+        }
+        let idents = pre
+            .into_iter()
+            .flat_map(|p| p.split('.'))
+            .map(|i| {
+                i.parse()
+                    .map_or_else(|_| Ident::Name(i.to_string()), Ident::Num)
+            })
+            .collect();
+        (numbers, pre.is_none(), idents)
+    };
+    versions.into_iter().max_by(|a, b| key(a).cmp(&key(b)))
 }
 
 #[cfg(test)]
 mod version_skew_tests {
     use super::*;
+
+    #[test]
+    fn the_highest_cursor_extension_version_wins() {
+        let found = ["0.3.9", "0.10.0", "0.4.0"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.10.0"));
+        assert_eq!(highest_version(Vec::new()), None);
+    }
+
+    #[test]
+    fn a_release_outranks_its_pre_release() {
+        let found = ["0.5.0", "0.5.0-rc.1", "0.4.9"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5.0"));
+        let found = ["0.5.0-rc.1", "0.5.0", "0.4.9"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5.0"));
+        let found = ["0.5.0-rc.1", "0.4.9"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5.0-rc.1"));
+        let found = ["0.5.0+build.7", "0.5.0-rc.2"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5.0+build.7"));
+    }
+
+    #[test]
+    fn pre_releases_and_short_cores_follow_semver() {
+        // bd !696 NITs: rc.2 above rc.1 in either order, and "0.5" is "0.5.0"
+        for found in [["0.5.0-rc.2", "0.5.0-rc.1"], ["0.5.0-rc.1", "0.5.0-rc.2"]] {
+            assert_eq!(
+                highest_version(found.map(String::from)).as_deref(),
+                Some("0.5.0-rc.2")
+            );
+        }
+        let found = ["0.5.0-rc.10", "0.5.0-rc.9"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5.0-rc.10"));
+        let found = ["0.5.0-rc", "0.5.0-1"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5.0-rc"));
+        let found = ["0.5.0-rc.1.1", "0.5.0-rc.1"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5.0-rc.1.1"));
+        let found = ["0.5.1", "0.5"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5.1"));
+        let found = ["0.4.9", "0.5"].map(String::from);
+        assert_eq!(highest_version(found).as_deref(), Some("0.5"));
+    }
+
+    #[test]
+    fn the_current_cursor_extension_is_in_step() {
+        let (outcome, advice) = bridge_version_outcome(Bridge::Cursor, "0.4.0", "3.12.8");
+        assert!(outcome.ok, "{}", outcome.line);
+        assert!(advice.is_none());
+        assert!(outcome.line.contains("0.4.0"));
+    }
 
     #[test]
     fn compatible_same_version() {

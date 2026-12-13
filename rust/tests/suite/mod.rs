@@ -4,8 +4,11 @@
 //! holds one linked test artifact instead of ~100 (was 17-25 GB of disk).
 //! Add new integration tests as modules here, NOT as new tests/*.rs files —
 //! unless the test mutates process env (set_var) or depends on exclusive
-//! process-global state (Config cache, graph-idx lock): those need their own
-//! process and stay as standalone tests/*.rs binaries.
+//! process-global state (Config cache, graph-idx lock): those go into the
+//! Engine's `engine` binary (rust/tests/engine.rs) or this package's
+//! `integration` binary (crates/lean-ctx/tests/integration.rs), which run one
+//! thread under libtest and one process per test under nextest. Only a test
+//! that needs a process no other test touched gets a `[[test]]` of its own.
 //!
 //! The whole binary runs against a throwaway data dir with the ambient agent
 //! scope removed — see `hermetic_env`.
@@ -16,6 +19,12 @@ mod cli_anti_inflation;
 mod cli_cache_errors;
 mod cli_characterization;
 mod cli_help_safety_1906;
+mod cloud_bus_control;
+mod cloud_bus_cross_instance;
+mod cloud_connector_cli;
+mod cloud_contract_fake;
+mod cloud_fake_wire_conformance;
+mod cloud_vault_resolution;
 mod compaction_cache_scenarios;
 mod compaction_survival_tests;
 mod completion_coverage;
@@ -45,14 +54,10 @@ mod evidence_bundle_v2_contract;
 mod execution_receipt_roundtrip;
 mod gateway_e2e;
 mod glob_cli_556;
+mod govern_compaction_reread;
 mod graph_export_contract;
 mod hardening_ir_traits;
 mod hermetic_env;
-mod hive_bus_control;
-mod hive_bus_cross_instance;
-mod hive_connector_cli;
-mod hive_contract_fake;
-mod hive_fake_wire_conformance;
 mod hn_hardening_scenarios;
 mod hook_connect_only_566;
 mod http_server_streamable;
@@ -75,6 +80,7 @@ mod mcp_preinit_method_not_found_1454;
 mod mcp_process;
 #[cfg(unix)]
 mod mcp_pty_startup_1595;
+mod mcp_stateless_root_rc349;
 mod metrics_contract;
 mod ocla_capability_path_benchmark;
 mod ocla_contract_suite_v1;
@@ -111,6 +117,8 @@ mod secret_scan_artifacts;
 mod security_hardening;
 mod security_resolve_path_guard;
 mod sensitivity_floor;
+mod serve_stop_scoped;
+mod service_guards_scoped;
 mod session_lock_timeout_scenarios;
 mod setup_ci_smoke;
 mod setup_dry_run;

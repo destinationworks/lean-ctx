@@ -50,15 +50,15 @@ impl McpTool for CtxPatchTool {
     fn tool_def(&self) -> Tool {
         tool_def(
             "ctx_patch",
-            "Safe file edit, project-relative paths. replace_unique(path,old_text,new_text): \
+            "Safe file edit; relative paths as in ctx_read. replace_unique(path,old_text,new_text): \
              exact unique replacement, needs no anchors. Line ops take line+hash from \
              ctx_read(mode=\"anchored:N-M\"); CONFLICT means re-read. ops[] batch \
              (cross-file, incl. replace_unique/replace_symbol); create and replace_all only \
-             as top-level calls.",
+             as top-level calls. A 0-byte file: create, or replace_unique with old_text=\"\".",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
+                    "path": { "type": "string", "description": "Absolute, or relative to project root (in a git worktree use absolute paths)" },
                     "op": { "type": "string", "enum": ["set_line", "replace_lines", "insert_after", "delete", "replace_unique", "replace_symbol", "create", "replace_all"] },
                     "line": { "type": "integer" },
                     "hash": { "type": "string" },
@@ -104,47 +104,55 @@ impl McpTool for CtxPatchTool {
         args: &Map<String, Value>,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ErrorData> {
-        let inferred = infer_replace_unique(args);
-        let args = inferred.as_ref().unwrap_or(args);
-
-        // replace_symbol is a whole-symbol rewrite — delegate to the LSP/IDE-aware
-        // ctx_refactor so there is one symbol-edit implementation (epic #1008).
-        if crate::tools::ctx_patch::is_replace_symbol(args) {
-            return delegate_replace_symbol(args, ctx);
-        }
-
-        if get_str(args, "op").as_deref() == Some("replace_unique") {
-            return delegate_replace_unique(args, ctx);
-        }
-
-        // #825: replace_all short-circuits before anchor parsing.
-        if get_str(args, "op").as_deref() == Some("replace_all") {
-            return handle_replace_all(args, ctx);
-        }
-
-        // #1088: replace_unique/replace_symbol are allowed inside ops[]. Split
-        // the batch into runs: each delegated op reuses its single-op write
-        // path; consecutive anchored ops keep shared-preimage batch semantics.
-        if let Some(arr) = args.get("ops").and_then(Value::as_array) {
-            // GH #1433: pre-validate before any ops are applied.
-            for (i, v) in arr.iter().enumerate() {
-                if let Some(kind) = is_unbatchable_op(v) {
-                    return Err(ErrorData::invalid_params(
-                        format!(
-                            "ops[{i}]: {kind} cannot be batched in ops[] \
-                             — send it as a separate top-level ctx_patch call"
-                        ),
-                        None,
-                    ));
-                }
-            }
-            if arr.iter().any(|v| delegated_op_kind(v).is_some()) {
-                return handle_mixed_batch(args, arr, ctx);
-            }
-        }
-
-        handle_anchored(args, ctx)
+        // Unit claims (A-claims): every write below checks other agents'
+        // claims on the units it touches and claims them for this agent.
+        // Relative paths name the project root (#2262): a ctx_shell `cwd`
+        // never moves their base, so there is no doubled path to resolve here.
+        crate::tools::claims_gate::scoped(ctx, || handle_patch(args, ctx))
     }
+}
+
+fn handle_patch(args: &Map<String, Value>, ctx: &ToolContext) -> Result<ToolOutput, ErrorData> {
+    let inferred = infer_replace_unique(args);
+    let args = inferred.as_ref().unwrap_or(args);
+
+    // replace_symbol is a whole-symbol rewrite — delegate to the LSP/IDE-aware
+    // ctx_refactor so there is one symbol-edit implementation (epic #1008).
+    if crate::tools::ctx_patch::is_replace_symbol(args) {
+        return delegate_replace_symbol(args, ctx);
+    }
+
+    if get_str(args, "op").as_deref() == Some("replace_unique") {
+        return delegate_replace_unique(args, ctx);
+    }
+
+    // #825: replace_all short-circuits before anchor parsing.
+    if get_str(args, "op").as_deref() == Some("replace_all") {
+        return handle_replace_all(args, ctx);
+    }
+
+    // #1088: replace_unique/replace_symbol are allowed inside ops[]. Split
+    // the batch into runs: each delegated op reuses its single-op write
+    // path; consecutive anchored ops keep shared-preimage batch semantics.
+    if let Some(arr) = args.get("ops").and_then(Value::as_array) {
+        // GH #1433: pre-validate before any ops are applied.
+        for (i, v) in arr.iter().enumerate() {
+            if let Some(kind) = is_unbatchable_op(v) {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "ops[{i}]: {kind} cannot be batched in ops[] \
+                             — send it as a separate top-level ctx_patch call"
+                    ),
+                    None,
+                ));
+            }
+        }
+        if arr.iter().any(|v| delegated_op_kind(v).is_some()) {
+            return handle_mixed_batch(args, arr, ctx);
+        }
+    }
+
+    handle_anchored(args, ctx)
 }
 
 /// Anchored pipeline: a single anchored op or an ops[] batch of anchored edits
@@ -486,8 +494,7 @@ fn delegated_op_call(
     sub_ctx.path_errors.remove("path");
     match get_str(&sub, "path") {
         Some(raw) => {
-            let resolved = sub_ctx
-                .resolve_path_sync(&raw)
+            let resolved = resolve_op_path(&sub_ctx, &raw)
                 .map_err(|e| ErrorData::invalid_params(format!("ops[{i}]: path: {e}"), None))?;
             sub_ctx
                 .ensure_writable(&resolved)
@@ -517,6 +524,17 @@ fn delegate_replace_unique(
     let edit_args =
         build_unique_edit_args(args).map_err(|message| ErrorData::invalid_params(message, None))?;
 
+    // #2223: an empty old_text quotes nothing, so it can only fill a file that
+    // holds nothing. Admit it for an existing 0-byte regular file only; ctx_edit
+    // re-checks emptiness under its per-file lock right before the atomic write,
+    // so content that appears in between is refused, never overwritten.
+    if get_str(&edit_args, "old_string").is_some_and(|old| old.is_empty()) {
+        let path = require_resolved_path(ctx, args, "path")?;
+        if let Some(message) = empty_old_text_refusal(std::path::Path::new(&path)) {
+            return Err(ErrorData::invalid_params(message, None));
+        }
+    }
+
     if get_bool(args, "dry_run").unwrap_or(false) {
         let old_text = get_str(args, "old_text")
             .or_else(|| get_str(args, "old_string"))
@@ -533,12 +551,39 @@ fn delegate_replace_unique(
     crate::tools::registered::ctx_edit::handle_edit(&edit_args, ctx, host_draws_diffs(ctx))
 }
 
+/// Why an empty `old_text` cannot target `path`, naming the op that can; `None`
+/// for an existing empty regular file (a symlink is refused, as `op=create`
+/// refuses it).
+fn empty_old_text_refusal(path: &std::path::Path) -> Option<String> {
+    let shown = path.display();
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() && meta.len() == 0 => None,
+        Ok(meta) if meta.file_type().is_file() => Some(format!(
+            "replace_unique with empty old_text only fills an existing empty (0-byte) file; \
+             {shown} has content. Quote unique text from it as old_text, or use anchored ops \
+             (ctx_read mode=\"anchored\" → insert_after/set_line/replace_lines)"
+        )),
+        Ok(_) => Some(format!(
+            "replace_unique with empty old_text only fills an existing empty regular file; \
+             {shown} is not one (symlink or directory)"
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(format!(
+            "replace_unique with empty old_text only fills an existing empty file; \
+             {shown} does not exist — use op=create to write a new file"
+        )),
+        Err(error) => Some(format!("cannot inspect {shown}: {error}")),
+    }
+}
+
 fn build_unique_edit_args(args: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    // An empty old_text is admitted here; `delegate_replace_unique` limits it
+    // to an existing empty file (#2223).
     let old_text = get_str(args, "old_text")
         .or_else(|| get_str(args, "old_string"))
-        .filter(|text| !text.is_empty())
         .ok_or_else(|| {
-            "replace_unique requires non-empty old_text (old_string also accepted)".to_string()
+            "replace_unique requires old_text (old_string also accepted); an empty \
+             old_text fills an existing empty file"
+                .to_string()
         })?;
     let new_text = get_str(args, "new_text")
         .or_else(|| get_str(args, "new_string"))
@@ -550,6 +595,9 @@ fn build_unique_edit_args(args: &Map<String, Value>) -> Result<Map<String, Value
     edit_args.insert("replace_all".into(), Value::Bool(false));
     edit_args.remove("old_text");
     edit_args.remove("op");
+    // ctx_edit's create=true overwrites a whole file; replace_unique never
+    // means that, so a stray `create` key must not reach it.
+    edit_args.remove("create");
     Ok(edit_args)
 }
 
@@ -597,8 +645,7 @@ fn plan_groups(
 
     let mut groups = Vec::with_capacity(grouped.len());
     for (raw_path, op_objs) in grouped {
-        let resolved = ctx
-            .resolve_path_sync(&raw_path)
+        let resolved = resolve_op_path(ctx, &raw_path)
             .map_err(|e| ErrorData::invalid_params(format!("path: {e}"), None))?;
         ctx.ensure_writable(&resolved)
             .map_err(|e| ErrorData::invalid_params(e, None))?;
@@ -608,6 +655,12 @@ fn plan_groups(
         groups.push((resolved, ops));
     }
     Ok(groups)
+}
+
+/// A batch op's own `path`, resolved like the top-level `path`: against the
+/// project root (#2262), so a batch and a single op name the same file.
+fn resolve_op_path(ctx: &ToolContext, raw: &str) -> Result<String, String> {
+    ctx.resolve_path_sync(raw)
 }
 
 /// Pure grouping: bucket batch op objects by their own `path` (or the batch's
@@ -668,7 +721,7 @@ fn apply_one(
         // registry ctx_edit/ctx_read use), so anchored and str_replace edits of
         // one file never interleave (issue #320). Correctness across processes
         // still rests on the TOCTOU preimage guard + atomic rename.
-        let file_lock = lean_ctx::core::path_locks::per_file_lock(&path);
+        let file_lock = lean_ctx_ext::core::path_locks::per_file_lock(&path);
         let _file_guard = {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
@@ -698,7 +751,10 @@ fn apply_one(
 
         // Heavy disk I/O — no global cache lock held here.
         let before = std::fs::read(&path).unwrap_or_default();
-        let (output, effect) = crate::tools::ctx_patch::run_io(params, &last_mode);
+        let (output, effect) =
+            crate::tools::edit_recovery::with_project_root(&ctx.project_root, || {
+                crate::tools::ctx_patch::run_io(params, &last_mode)
+            });
         let written = matches!(effect, crate::tools::ctx_edit::CacheEffect::Invalidate);
 
         if written {
@@ -884,6 +940,7 @@ fn replace_all_write(
     new_content: &str,
 ) -> Result<(), String> {
     let path = std::path::Path::new(path);
+    crate::tools::claims_gate::before_write(path, Some(&pre.text), new_content)?;
     crate::tools::edit_io::ensure_preimage_still_matches(
         path,
         &pre.fp,
@@ -893,6 +950,30 @@ fn replace_all_write(
         path,
         new_content.as_bytes(),
         Some(&pre.permissions),
+    )
+}
+
+/// #2308: the root the admitted read of a bulk replace is rooted at.
+///
+/// `path` has already passed the call's path jail, which honours the user's
+/// `path_jail` / `path_jail_scope` (the same check `replace_unique` relies on).
+/// The rooted reader re-checks containment against the root it is given, so a
+/// file the call admitted outside every project root (for example under
+/// `path_jail_scope = "home"`) was refused as "outside the rooted read
+/// boundary". Such a file is read rooted at its own directory instead: the
+/// no-follow open, the size cap and the gateway admission all still apply,
+/// only the project-root containment the call already relaxed is not repeated.
+fn replace_all_root(path: &str, context_root: &str) -> String {
+    use crate::tools::admitted_sources::canonical;
+    let target = canonical(std::path::Path::new(path));
+    if !context_root.trim().is_empty()
+        && target.starts_with(canonical(std::path::Path::new(context_root)))
+    {
+        return context_root.to_string();
+    }
+    target.parent().map_or_else(
+        || context_root.to_string(),
+        |dir| dir.to_string_lossy().into_owned(),
     )
 }
 
@@ -908,12 +989,15 @@ fn handle_replace_all(
 
     // The per-file lock is held from the read through the write, so another
     // edit of this file in this process cannot land between them.
-    let file_lock = lean_ctx::core::path_locks::per_file_lock(&path);
+    let file_lock = lean_ctx_ext::core::path_locks::per_file_lock(&path);
     let _guard = file_lock
         .lock()
         .map_err(|_| ErrorData::internal_error(format!("lock contention for {path}"), None))?;
 
-    let root = crate::tools::admitted_sources::root_in_context(&path, ctx);
+    let root = replace_all_root(
+        &path,
+        &crate::tools::admitted_sources::root_in_context(&path, ctx),
+    );
     let (pre, count) = replace_all_plan(&path, &root, &find).map_err(tool_execution_error)?;
     if count == 0 {
         return Ok(ToolOutput::simple(format!(
@@ -956,6 +1040,40 @@ fn handle_replace_all(
 mod replace_all_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn root_stays_the_project_root_for_a_file_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sub").join("a.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        assert_eq!(replace_all_root(&file.to_string_lossy(), &root), root);
+    }
+
+    /// #2308: a file the call's jail admitted outside the project root is
+    /// planned (read and counted), not refused as outside the read boundary.
+    #[test]
+    fn file_outside_the_project_root_is_read_from_its_own_directory() {
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("probe.txt");
+        std::fs::write(&file, "foo bar foo\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let project_root = project.path().to_string_lossy().into_owned();
+
+        // Rooted at the project, the file is refused (the #2308 report).
+        assert!(replace_all_plan(&path, &project_root, "foo").is_err());
+
+        let root = replace_all_root(&path, &project_root);
+        assert_eq!(
+            std::path::Path::new(&root),
+            crate::tools::admitted_sources::canonical(elsewhere.path())
+        );
+        let (pre, count) = replace_all_plan(&path, &root, "foo").unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(pre.text, "foo bar foo\n");
+    }
 
     fn obj(v: Value) -> Map<String, Value> {
         match v {
@@ -1250,5 +1368,78 @@ mod batch_grouping_tests {
         // replace_all keeps its own find/replace keys.
         let replace_all = json!({"op": "replace_all", "path": "a.rs", "find": "a", "replace": "b"});
         assert!(infer_replace_unique(replace_all.as_object().unwrap()).is_none());
+    }
+
+    /// Runs `replace_unique` with an empty old_text against `path` through the
+    /// full tool handler (PathJail-resolved path, ctx_edit write path).
+    fn empty_old_text_patch(
+        root: &std::path::Path,
+        path: &std::path::Path,
+    ) -> Result<String, ErrorData> {
+        let resolved = path.to_string_lossy().into_owned();
+        let ctx = ToolContext {
+            project_root: root.to_string_lossy().into_owned(),
+            resolved_paths: std::collections::HashMap::from([("path".into(), resolved.clone())]),
+            cache: Some(std::sync::Arc::new(tokio::sync::RwLock::new(
+                lean_ctx::core::cache::SessionCache::new(),
+            ))),
+            ..ToolContext::default()
+        };
+        let args = json!({
+            "op": "replace_unique", "path": resolved, "old_text": "", "new_text": "filled\n"
+        });
+        tokio::task::block_in_place(|| CtxPatchTool.handle(args.as_object().unwrap(), &ctx))
+            .map(|out| out.text)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replace_unique_with_empty_old_text_fills_an_empty_file() {
+        // #2223: a 0-byte file had no satisfiable replace_unique input.
+        let _iso = lean_ctx::core::data_dir::isolated_data_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("empty.txt");
+        std::fs::write(&file, "").unwrap();
+        let text = empty_old_text_patch(dir.path(), &file).expect("empty file is filled");
+        assert!(text.contains("created empty.txt"), "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "filled\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replace_unique_with_empty_old_text_refuses_other_targets() {
+        let _iso = lean_ctx::core::data_dir::isolated_data_dir();
+        let dir = tempfile::tempdir().unwrap();
+
+        let full = dir.path().join("full.txt");
+        std::fs::write(&full, "keep\n").unwrap();
+        let err = empty_old_text_patch(dir.path(), &full).unwrap_err();
+        assert!(err.message.contains("anchored"), "{}", err.message);
+        assert_eq!(std::fs::read_to_string(&full).unwrap(), "keep\n");
+
+        let missing = dir.path().join("missing.txt");
+        let err = empty_old_text_patch(dir.path(), &missing).unwrap_err();
+        assert!(err.message.contains("op=create"), "{}", err.message);
+        assert!(!missing.exists(), "replace_unique must not create files");
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.txt");
+            std::fs::write(&target, "").unwrap();
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = empty_old_text_patch(dir.path(), &link).unwrap_err();
+            assert!(err.message.contains("not one"), "{}", err.message);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn replace_unique_never_forwards_a_whole_file_create() {
+        let args = Map::from_iter([
+            ("old_text".into(), json!("old")),
+            ("new_text".into(), json!("new")),
+            ("create".into(), json!(true)),
+        ]);
+        let mapped = build_unique_edit_args(&args).expect("valid mapping");
+        assert!(!mapped.contains_key("create"));
     }
 }

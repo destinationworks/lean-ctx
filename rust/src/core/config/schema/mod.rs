@@ -5,6 +5,8 @@
 
 use serde::Serialize;
 use std::collections::BTreeMap;
+#[cfg(test)]
+mod drift_tests;
 mod sections_advanced;
 mod sections_core;
 mod sections_features;
@@ -113,6 +115,18 @@ fn governor_section() -> SectionSchema {
             "LEAN_CTX_GOVERNOR_R4",
             "template collapse of large Bash output",
         ),
+        (
+            "r5",
+            "on",
+            "LEAN_CTX_GOVERNOR_R5",
+            "outline instead of a first whole read of a large code file (Read, `cat <file>`, Code Mode script reads)",
+        ),
+        (
+            "r6",
+            "shadow",
+            "LEAN_CTX_GOVERNOR_R6",
+            "large Grep content result grouped by file (ripgrep --heading layout, lossless)",
+        ),
     ] {
         keys.insert(
             rule.into(),
@@ -205,7 +219,7 @@ impl ConfigSchema {
         sections_core::build(&mut sections);
         sections_features::build(&mut sections);
         sections_advanced::build(&mut sections);
-        sections.insert("hive".into(), crate::core::config::hive::schema_section());
+        sections.insert("cloud".into(), crate::core::config::cloud::schema_section());
         sections.insert("intelligence_runtime".into(), SectionSchema {
             description: "Global-only optional runtime consent and independent staging pins; project overrides never apply".into(),
             keys: [
@@ -279,6 +293,44 @@ impl ConfigSchema {
         keys.sort();
         keys.dedup();
         keys
+    }
+}
+
+impl ConfigSchema {
+    /// Leaf keys `Config::default()` serialises (so the loader accepts them and
+    /// `config init --full` writes them) that have no schema entry yet, with
+    /// their default value. The generated reference lists them so it names
+    /// every accepted key even before each one has a description (gh-2283).
+    pub fn undocumented_keys(&self) -> Vec<(String, toml::Value)> {
+        fn walk(
+            schema: &ConfigSchema,
+            table: &toml::value::Table,
+            prefix: &str,
+            out: &mut Vec<(String, toml::Value)>,
+        ) {
+            for (k, v) in table {
+                let full = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match v {
+                    toml::Value::Table(sub) if !sub.is_empty() => walk(schema, sub, &full, out),
+                    // An empty table that is itself a schema section is documented.
+                    toml::Value::Table(_) if schema.sections.contains_key(&full) => {}
+                    _ if schema.lookup(&full).is_none() => out.push((full, v.clone())),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(toml::Value::Table(table)) =
+            toml::Value::try_from(crate::core::config::Config::default())
+        {
+            walk(self, &table, "", &mut out);
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 }
 

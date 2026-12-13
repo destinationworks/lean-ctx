@@ -215,7 +215,7 @@ const WORD_OPERATORS: &[&str] = &[
 const SCRIPT_BLOCK_ALIASES: &[&str] = &["%", "?", "foreach", "where"];
 
 /// Text this module found inside a statement, for the walker to validate.
-pub(super) enum Found {
+pub enum Found {
     /// A pipeline, validated like any command line.
     Command(String),
     /// The body of a `{ … }` block; see [`block_statement_commands`].
@@ -232,55 +232,98 @@ pub(super) enum Found {
 /// POSIX shell every context is `Strict`: a single operand (`$t.Actions`,
 /// `($t)`, `@(cmd)`, `[Type]::Member()`) or nothing.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub enum Mode {
     Strict,
     PowerShell,
 }
 
-#[cfg(test)]
 thread_local! {
-    static FORCED_HOST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FORCED_HOST: std::cell::Cell<Option<Dialect>> = const { std::cell::Cell::new(None) };
 }
 
-/// Test-only override of the executing shell for this thread.
-#[cfg(test)]
-pub(super) struct HostGuard {
-    prev: Option<bool>,
+/// The shell that actually executes the checked line. The check cannot read
+/// this from the process: `ctx_execute` always runs `bash -c` on Unix and the
+/// hook for the Bash tool hands the line to bash, whatever shell this process
+/// resolves, while the PowerShell tool runs PowerShell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dialect {
+    Posix,
+    PowerShell,
+    Cmd,
 }
 
-#[cfg(test)]
+/// Runs `f` with the allowlist reading the line for the shell that will
+/// execute it, instead of the one this process resolves.
+pub fn with_dialect<T>(dialect: Dialect, f: impl FnOnce() -> T) -> T {
+    let _restore = HostGuard::dialect(dialect);
+    f()
+}
+
+/// Scoped override of the executing shell for this thread.
+pub struct HostGuard {
+    prev: Option<Dialect>,
+}
+
 impl HostGuard {
-    pub(super) fn powershell(on: bool) -> Self {
+    pub fn powershell(on: bool) -> Self {
+        Self::dialect(if on {
+            Dialect::PowerShell
+        } else {
+            Dialect::Posix
+        })
+    }
+
+    pub fn dialect(dialect: Dialect) -> Self {
         Self {
-            prev: FORCED_HOST.with(|host| host.replace(Some(on))),
+            prev: FORCED_HOST.with(|host| host.replace(Some(dialect))),
         }
     }
 }
 
-#[cfg(test)]
 impl Drop for HostGuard {
     fn drop(&mut self) {
         FORCED_HOST.with(|host| host.set(self.prev));
     }
 }
 
-/// The mode for the shell that runs the checked line: the one `ctx_shell`,
-/// `ctx_execute` and the shell aliases execute with.
-fn host_mode() -> Mode {
-    #[cfg(test)]
+/// The shell that runs the checked line: the one `ctx_shell` and the shell
+/// aliases execute with, unless the caller named the executor through
+/// [`with_dialect`].
+pub fn host_dialect() -> Dialect {
     if let Some(forced) = FORCED_HOST.with(std::cell::Cell::get) {
-        return if forced {
-            Mode::PowerShell
-        } else {
-            Mode::Strict
-        };
+        return forced;
     }
     let (shell, _) = crate::shell::shell_and_flag();
     if crate::shell::platform::is_powershell(&shell) {
+        return Dialect::PowerShell;
+    }
+    let name = std::path::Path::new(&shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name == "cmd" || name == "cmd.exe" {
+        Dialect::Cmd
+    } else {
+        Dialect::Posix
+    }
+}
+
+/// The mode for the shell that runs the checked line. cmd keeps the POSIX
+/// reading here; lines it cannot read that way are refused before any check
+/// (see `enforce_with` in the shell-policy crate).
+pub fn host_mode() -> Mode {
+    if host_dialect() == Dialect::PowerShell {
         Mode::PowerShell
     } else {
         Mode::Strict
     }
+}
+
+/// Does PowerShell run the checked line? For the lexer, which otherwise reads
+/// only POSIX shells.
+pub(super) fn host_is_powershell() -> bool {
+    host_mode() == Mode::PowerShell
 }
 
 /// Commands a PowerShell control-flow statement runs — its conditions, loop
@@ -290,7 +333,7 @@ fn host_mode() -> Mode {
 /// forms `if cmd; then`, `for x in …`, `for ((…))`, `do cmd` keep their own
 /// handling). `Some(Err)` when it is, but a part cannot be read: blocking is
 /// the only safe answer, because the unread part may hold a command.
-pub(super) fn statement_commands(segment: &str) -> Option<Result<Vec<Found>, ShellError>> {
+pub fn statement_commands(segment: &str) -> Option<Result<Vec<Found>, ShellError>> {
     let mut rest = segment.trim();
     if !starts_powershell_statement(rest) {
         return None;
@@ -378,17 +421,16 @@ pub(super) fn statement_commands(segment: &str) -> Option<Result<Vec<Found>, She
 /// `$p.WaitForExit()` — or `None` if `segment` is not one this module can
 /// prove inert apart from those commands.
 ///
-/// Under a POSIX shell only statements that open with PowerShell syntax (`$`,
-/// `(`, `@(`, `[Type]`) qualify: a bare or quoted word at statement start is
-/// a command there and stays with the allowlist.
-pub(super) fn expression_commands(segment: &str) -> Option<Vec<String>> {
-    let trimmed = segment.trim();
-    let mode = host_mode();
-    let opens_powershell = trimmed.starts_with(['$', '(', '[']) || trimmed.starts_with("@(");
-    if mode == Mode::Strict && !opens_powershell {
+/// Only PowerShell reads a statement as an expression. Under a POSIX shell
+/// (and cmd) nothing qualifies: `( "sh" )` is a subshell whose command word is
+/// `sh`, `$BASH` is a word that expands at run time, and `[Type]::Member` is a
+/// glob. Those statements stay with the walker, which accepts only a literal,
+/// allowlisted command word.
+pub fn expression_commands(segment: &str) -> Option<Vec<String>> {
+    if host_mode() == Mode::Strict {
         return None;
     }
-    scan_expression(trimmed, mode)
+    scan_expression(segment.trim())
 }
 
 /// Commands of one statement inside a `{ … }` block (a control-flow body or
@@ -397,7 +439,7 @@ pub(super) fn expression_commands(segment: &str) -> Option<Vec<String>> {
 /// Under PowerShell a local assignment (`$n = $n + 1`, `$i++`) is read too;
 /// scoped variables (`$env:PATH = …`) are not local and stay with the walker.
 /// Under a POSIX shell a block statement follows the statement-level rules.
-pub(super) fn block_statement_commands(statement: &str) -> Option<Vec<String>> {
+pub fn block_statement_commands(statement: &str) -> Option<Vec<String>> {
     let statement = statement.trim();
     if host_mode() == Mode::Strict {
         return expression_commands(statement);
@@ -407,7 +449,7 @@ pub(super) fn block_statement_commands(statement: &str) -> Option<Vec<String>> {
         Some(value) => value,
         None => statement,
     };
-    scan_expression(value, Mode::PowerShell)
+    scan_expression(value)
 }
 
 /// `$n = <value>`, `$n += <value>` → `<value>`; `$n++` / `$n--` → empty.
@@ -429,11 +471,17 @@ fn local_assignment_value(statement: &str) -> Option<&str> {
 
 /// Is every top-level segment of `command` a PowerShell statement or
 /// expression this module reads? Then an empty leaf list means the line runs
-/// no command, not that the walker found nothing to check.
-pub(super) fn is_inert_powershell(command: &str) -> bool {
-    let segments = super::extract_all_commands(command);
+/// no command, not that the walker found nothing to check. The target of a
+/// call operator (`& 'x'`) is a command, never inert.
+pub fn is_inert_powershell(command: &str) -> bool {
+    let Ok(segments) = super::compound::call_operator_segments(command) else {
+        return false;
+    };
     !segments.is_empty()
-        && segments.iter().all(|segment| {
+        && segments.iter().all(|(segment, call_target)| {
+            if *call_target {
+                return false;
+            }
             let statement = super::skip_powershell_assignment(segment);
             matches!(statement_commands(statement), Some(Ok(_)))
                 || expression_commands(statement).is_some()
@@ -444,7 +492,7 @@ pub(super) fn is_inert_powershell(command: &str) -> bool {
 /// (`ForEach-Object { … }`, `Where-Object { … }`, `@{e={ … }}`), which the
 /// cmdlet runs. Empty for anything that is not a known cmdlet or a
 /// script-block alias.
-pub(super) fn script_block_bodies(segment: &str, base: &str) -> Vec<String> {
+pub fn script_block_bodies(segment: &str, base: &str) -> Vec<String> {
     let takes_blocks = super::powershell::is_known_cmdlet(base)
         || SCRIPT_BLOCK_ALIASES
             .iter()
@@ -565,19 +613,24 @@ fn for_header_expressions(header: &str) -> Option<Vec<&str>> {
 
 /// A `( … )` group's commands: none if it is an inert expression apart from
 /// nested groups, otherwise the group is itself a pipeline to validate.
+/// Under a POSIX shell a group is always a pipeline (a subshell): no
+/// expression is inert there.
 fn group_commands(inner: &str, mode: Mode) -> Vec<String> {
     let inner = inner.trim();
     if inner.is_empty() {
         return Vec::new();
     }
-    scan_expression(inner, mode).unwrap_or_else(|| vec![inner.to_string()])
+    if mode == Mode::Strict {
+        return vec![inner.to_string()];
+    }
+    scan_expression(inner).unwrap_or_else(|| vec![inner.to_string()])
 }
 
 /// Scan a PowerShell expression. `Some(commands)` when every part is inert —
 /// variables, member reads, literals, operators, allowlisted .NET members —
 /// apart from the returned command texts of `( … )`, `@( … )` and `$( … )`.
-/// In `Strict` mode the expression must be one operand and nothing else.
-fn scan_expression(expr: &str, mode: Mode) -> Option<Vec<String>> {
+/// PowerShell only: a POSIX shell never gets here.
+fn scan_expression(expr: &str) -> Option<Vec<String>> {
     let bytes = expr.as_bytes();
     let mut commands = Vec::new();
     let mut i = 0;
@@ -588,15 +641,11 @@ fn scan_expression(expr: &str, mode: Mode) -> Option<Vec<String>> {
             continue;
         }
         if !expect_operand {
-            if mode == Mode::Strict {
-                return None;
-            }
             i = scan_operator(expr, i)?;
             expect_operand = true;
             continue;
         }
-        match scan_operand(expr, i, mode, &mut commands)? {
-            Operand::Prefix(_) if mode == Mode::Strict => return None,
+        match scan_operand(expr, i, &mut commands)? {
             Operand::Prefix(end) => i = end,
             Operand::Value(end, root) => {
                 i = scan_postfix(expr, end, root, &mut commands)?;
@@ -624,7 +673,7 @@ enum Operand {
     Prefix(usize),
 }
 
-fn scan_operand(expr: &str, i: usize, mode: Mode, commands: &mut Vec<String>) -> Option<Operand> {
+fn scan_operand(expr: &str, i: usize, commands: &mut Vec<String>) -> Option<Operand> {
     let bytes = expr.as_bytes();
     match bytes[i] {
         b'-' if bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) => {
@@ -642,7 +691,7 @@ fn scan_operand(expr: &str, i: usize, mode: Mode, commands: &mut Vec<String>) ->
         }
         b'(' => {
             let (inner, end) = balanced_paren_at(expr, i)?;
-            commands.extend(group_commands(inner, mode));
+            commands.extend(group_commands(inner, Mode::PowerShell));
             Some(Operand::Value(end, Root::Value))
         }
         b'@' | b'$' if bytes.get(i + 1) == Some(&b'(') => {
@@ -743,7 +792,7 @@ fn scan_postfix(expr: &str, mut i: usize, root: Root, commands: &mut Vec<String>
             }
             Some(b'[') => {
                 let close = matching_bracket(expr, i)?;
-                commands.extend(scan_expression(&expr[i + 1..close], Mode::PowerShell)?);
+                commands.extend(scan_expression(&expr[i + 1..close])?);
                 i = close + 1;
             }
             _ => return Some(i),
@@ -760,7 +809,7 @@ fn argument_commands(args: &str) -> Option<Vec<String>> {
     if args.trim().is_empty() {
         Some(Vec::new())
     } else {
-        scan_expression(args, Mode::PowerShell)
+        scan_expression(args)
     }
 }
 
@@ -840,6 +889,180 @@ fn string_end(s: &str, i: usize) -> Option<usize> {
     None
 }
 
+/// The bodies of the `( … )` groups in a PowerShell command line, outside
+/// strings and script blocks.
+///
+/// In argument mode PowerShell runs a group as a pipeline and passes its
+/// output: `echo (cmd)` and `git log --format=(cmd)` run `cmd`. The bodies are
+/// commands for the walker to check. A `$( … )`/`@( … )` group is returned
+/// too. A `{ … }` block is skipped: the walker reads the blocks a command runs
+/// itself. Empty when the host is not PowerShell, whose shells refuse such a
+/// group. `None` when a string, group or block does not close.
+pub fn argument_subexpressions(segment: &str) -> Option<Vec<&str>> {
+    if host_mode() != Mode::PowerShell {
+        return Some(Vec::new());
+    }
+    let bytes = segment.as_bytes();
+    let mut groups = Vec::new();
+    let mut j = 0;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\'' | b'"' => {
+                j = string_end(segment, j)?;
+                continue;
+            }
+            b'`' => j += 1,
+            b'{' => {
+                j = balanced_brace_at(segment, j)?.1;
+                continue;
+            }
+            // `$( … )` is a substitution: the substitution scan checks its
+            // body. An escaped `` `$ `` is no substitution, so its group is.
+            b'(' if j > 0 && bytes[j - 1] == b'$' && (j < 2 || bytes[j - 2] != b'`') => {
+                j = matching_paren(segment, j)? + 1;
+                continue;
+            }
+            b'(' => {
+                let close = matching_paren(segment, j)?;
+                groups.push(&segment[j + 1..close]);
+                j = close + 1;
+                continue;
+            }
+            b')' | b'}' => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    Some(groups)
+}
+
+/// Index of the `)` closing the `(` at `open`, skipping strings and escapes.
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\'' | b'"' => {
+                j = string_end(s, j)?;
+                continue;
+            }
+            b'`' => j += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The values of the hashtable literals `@{ key = value; … }` in a PowerShell
+/// command line, outside strings, `( … )` groups and script blocks.
+///
+/// A value is a statement: `@{a=cmd}` runs `cmd`. The values are returned for
+/// the walker to check as an assignment's right-hand side, which is what they
+/// are. Groups and blocks are skipped: the walker reads those itself, and a
+/// hashtable inside them meets this scan there. Empty when the host is not
+/// PowerShell. `None` when a string, group or block does not close.
+pub fn hashtable_values(segment: &str) -> Option<Vec<&str>> {
+    if host_mode() != Mode::PowerShell {
+        return Some(Vec::new());
+    }
+    let bytes = segment.as_bytes();
+    let mut values = Vec::new();
+    let mut j = 0;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\'' | b'"' => {
+                j = string_end(segment, j)?;
+                continue;
+            }
+            b'`' => j += 1,
+            b'(' => {
+                j = matching_paren(segment, j)? + 1;
+                continue;
+            }
+            b'{' => {
+                let (body, after) = balanced_brace_at(segment, j)?;
+                let literal = j > 0 && bytes[j - 1] == b'@' && (j < 2 || bytes[j - 2] != b'`');
+                if literal {
+                    values.extend(entry_values(body)?);
+                }
+                j = after;
+                continue;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    Some(values)
+}
+
+/// The value of every `key = value` entry in a hashtable body, and every key
+/// that is an expression rather than a bare word. Entries end at a top-level
+/// `;` or line break; a value runs from the entry's first top-level `=` to its
+/// end. A key is an expression too: `@{ (cmd) = 1 }` and `@{ $(cmd) = 1 }` run
+/// `cmd`, while a bare key (`a`, `Name`, `1`) is a string.
+fn entry_values(body: &str) -> Option<Vec<&str>> {
+    let bytes = body.as_bytes();
+    let mut values = Vec::new();
+    let mut entry = 0;
+    let mut eq: Option<usize> = None;
+    let mut j = 0;
+    let bare = |key: &str| {
+        key.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    // `None` for an entry without `=`: no hashtable PowerShell accepts.
+    let value = |entry: usize, eq: Option<usize>, end: usize| match eq {
+        Some(e) => {
+            let key = body[entry..e].trim();
+            let key = (!bare(key)).then_some(key);
+            Some([key, Some(body[e + 1..end].trim())])
+        }
+        None if body[entry..end].trim().is_empty() => Some([None, None]),
+        None => None,
+    };
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\'' | b'"' => {
+                j = string_end(body, j)?;
+                continue;
+            }
+            b'`' => j += 1,
+            b'(' => {
+                j = matching_paren(body, j)? + 1;
+                continue;
+            }
+            b'{' => {
+                j = balanced_brace_at(body, j)?.1;
+                continue;
+            }
+            b'[' => {
+                j = matching_bracket(body, j)? + 1;
+                continue;
+            }
+            b'=' if eq.is_none() => eq = Some(j),
+            b';' | b'\n' => {
+                values.extend(value(entry, eq, j)?.into_iter().flatten());
+                entry = j + 1;
+                eq = None;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    values.extend(value(entry, eq, bytes.len())?.into_iter().flatten());
+    values.retain(|v| !v.is_empty());
+    Some(values)
+}
+
 fn matching_bracket(s: &str, open: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut depth = 0usize;
@@ -862,6 +1085,17 @@ fn matching_bracket(s: &str, open: usize) -> Option<usize> {
         j += 1;
     }
     None
+}
+
+/// The body of `s` when all of it is one `{ … }` script block (`{ a }`, not
+/// `{ a } + { b }`), quote-aware.
+pub fn whole_script_block(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if !s.starts_with('{') {
+        return None;
+    }
+    let (body, after) = balanced_brace_at(s, 0)?;
+    (after == s.len()).then_some(body)
 }
 
 /// Inner text of the `{ … }` opening at `open`, quote-aware, and the index

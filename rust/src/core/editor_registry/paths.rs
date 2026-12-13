@@ -8,6 +8,17 @@ pub fn zed_settings_path(home: &std::path::Path) -> PathBuf {
     }
 }
 
+/// Goose's config directory: `~/.config/goose` on macOS and Linux,
+/// `%APPDATA%\Block\goose\config` on Windows.
+pub fn goose_config_dir(home: &std::path::Path) -> PathBuf {
+    if cfg!(windows)
+        && let Some(appdata) = std::env::var_os("APPDATA")
+    {
+        return PathBuf::from(appdata).join("Block/goose/config");
+    }
+    home.join(".config/goose")
+}
+
 pub fn zed_config_dir(home: &std::path::Path) -> PathBuf {
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/Zed")
@@ -239,10 +250,50 @@ pub fn omp_agent_dir(home: &Path) -> PathBuf {
 /// without mutating process-global environment state. A blank/whitespace-only
 /// override is not a usable directory and falls back to the default layout.
 pub(crate) fn omp_agent_dir_from(home: &Path, override_dir: Option<&str>) -> PathBuf {
-    if let Some(explicit) = override_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(explicit);
+    agent_dir_from(home, override_dir, ".omp/agent")
+}
+
+/// The part of `explicit` below `~`, as Pi's `normalizePath` reads it:
+/// `~/x` everywhere, and `~\x` only on Windows, where `\` is a separator;
+/// elsewhere a backslash is a filename character, so the value stays literal
+/// (and relative, so it is refused). `windows` is a parameter so both
+/// platforms' rules are tested on every OS.
+fn home_relative_part(explicit: &str, windows: bool) -> Option<&str> {
+    explicit
+        .strip_prefix("~/")
+        .or_else(|| windows.then(|| explicit.strip_prefix("~\\")).flatten())
+}
+
+/// `PI_CODING_AGENT_DIR` semantics shared by Pi and its fork Oh My Pi: a
+/// non-blank override replaces the whole directory, else `home/default_rel`.
+///
+/// Like Pi's own `getAgentDir` (`expandTildePath` → `normalizePath`), a
+/// leading `~` or `~/` (also `~\` on Windows)
+/// expands against `home`, so an unexpanded value from a quoted export or an
+/// IDE env file still names the dir Pi reads. A value that is still relative
+/// is ignored: it would resolve against lean-ctx's working directory (often a
+/// project repo), not Pi's, and Pi would never read what lands there.
+fn agent_dir_from(home: &Path, override_dir: Option<&str>, default_rel: &str) -> PathBuf {
+    let Some(explicit) = override_dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return home.join(default_rel);
+    };
+    let home_relative = home_relative_part(explicit, cfg!(windows));
+    let expanded = if explicit == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = home_relative {
+        home.join(rest)
+    } else {
+        PathBuf::from(explicit)
+    };
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        tracing::warn!(
+            "PI_CODING_AGENT_DIR={explicit:?} is not an absolute path; using {}",
+            home.join(default_rel).display()
+        );
+        home.join(default_rel)
     }
-    home.join(".omp/agent")
 }
 
 pub fn omp_mcp_path(home: &Path) -> PathBuf {
@@ -251,6 +302,23 @@ pub fn omp_mcp_path(home: &Path) -> PathBuf {
 
 pub fn omp_agents_path(home: &Path) -> PathBuf {
     omp_agent_dir(home).join("AGENTS.md")
+}
+
+/// Stock Pi's user-level agent directory (`~/.pi/agent`). Pi loads
+/// `<agent-dir>/AGENTS.md` as global context and honours the same
+/// `PI_CODING_AGENT_DIR` full override (pi-mono `docs/configuration.md`).
+pub fn pi_agent_dir(home: &Path) -> PathBuf {
+    pi_agent_dir_from(home, std::env::var("PI_CODING_AGENT_DIR").ok().as_deref())
+}
+
+/// Env-free core of [`pi_agent_dir`]; a blank override falls back to the default.
+pub(crate) fn pi_agent_dir_from(home: &Path, override_dir: Option<&str>) -> PathBuf {
+    agent_dir_from(home, override_dir, ".pi/agent")
+}
+
+/// The global instruction file Pi actually reads (`<agent-dir>/AGENTS.md`).
+pub fn pi_agents_path(home: &Path) -> PathBuf {
+    pi_agent_dir(home).join("AGENTS.md")
 }
 
 /// Qoder CLI stores user-scoped MCP servers in the shared Qoder settings file.
@@ -433,6 +501,82 @@ pub fn codewhale_detect_path(home: &Path) -> PathBuf {
     current
 }
 
+/// Meta Muse Code's user config dir (GH #2198): `$XDG_CONFIG_HOME/muse`, or
+/// `~/.config/muse` when the variable is unset. It holds `settings.json` and
+/// the user `skills/` dir.
+///
+/// Source: <https://meta-models.github.io/muse-code-sdk/1.4/guides/extend/mcp-servers/>
+/// ("`$XDG_CONFIG_HOME/muse/settings.json`, or `~/.config/muse/settings.json`
+/// when the variable is unset"). No per-OS variant is documented.
+///
+/// `XDG_CONFIG_HOME` belongs to the current user's own home: it is applied
+/// only when `home` is that home, so a caller that passes another home (a
+/// test fixture, a sandboxed setup) never reaches the user's real file.
+pub fn muse_config_dir(home: &Path) -> PathBuf {
+    let own_home = crate::core::pathutil::home_dirs()
+        .iter()
+        .any(|own| own == home);
+    let xdg = own_home
+        .then(|| std::env::var("XDG_CONFIG_HOME").ok())
+        .flatten();
+    resolve_muse_config_dir(home, xdg.as_deref())
+}
+
+/// `<muse_config_dir>/settings.json` — the user settings file Muse Code reads
+/// MCP servers from (`mcpServers`, `schema_version: 1` required).
+pub fn muse_settings_path(home: &Path) -> PathBuf {
+    muse_config_dir(home).join("settings.json")
+}
+
+/// Pure resolver behind [`muse_config_dir`]; the env lookup is lifted to the
+/// caller so tests cover `XDG_CONFIG_HOME` without mutating process env.
+/// Per the XDG base-directory spec a relative or empty value is ignored.
+fn resolve_muse_config_dir(home: &Path, xdg_config_home: Option<&str>) -> PathBuf {
+    if let Some(xdg) = xdg_config_home {
+        let xdg = xdg.trim();
+        if !xdg.is_empty() && Path::new(xdg).is_absolute() {
+            return PathBuf::from(xdg).join("muse");
+        }
+    }
+    home.join(".config").join("muse")
+}
+
+#[cfg(test)]
+mod muse_tests {
+    use super::*;
+
+    #[test]
+    fn muse_config_dir_defaults_to_dot_config_muse() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            resolve_muse_config_dir(home, None),
+            PathBuf::from("/home/u/.config/muse")
+        );
+    }
+
+    #[test]
+    fn muse_config_dir_honours_absolute_xdg_config_home() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let xdg = tmp.path().join("xdg");
+        assert_eq!(
+            resolve_muse_config_dir(Path::new("/home/u"), Some(&xdg.to_string_lossy())),
+            xdg.join("muse")
+        );
+    }
+
+    #[test]
+    fn muse_config_dir_ignores_blank_or_relative_xdg_config_home() {
+        let home = Path::new("/home/u");
+        for value in ["", "   ", "relative/xdg"] {
+            assert_eq!(
+                resolve_muse_config_dir(home, Some(value)),
+                PathBuf::from("/home/u/.config/muse"),
+                "XDG_CONFIG_HOME={value:?} must fall back to ~/.config"
+            );
+        }
+    }
+}
+
 pub fn augment_cli_settings_path(home: &Path) -> PathBuf {
     home.join(".augment/settings.json")
 }
@@ -594,7 +738,9 @@ mod tests {
 
 #[cfg(test)]
 mod omp_path_tests {
-    use super::{omp_agent_dir_from, omp_agents_path, omp_mcp_path};
+    use super::{
+        home_relative_part, omp_agent_dir_from, omp_agents_path, omp_mcp_path, pi_agent_dir_from,
+    };
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -607,10 +753,40 @@ mod omp_path_tests {
 
     #[test]
     fn pi_coding_agent_dir_is_a_full_override() {
+        // An absolute path on every OS (`/elsewhere` has no drive on Windows).
+        let elsewhere = std::env::temp_dir().join("elsewhere/omp-agent");
         assert_eq!(
-            omp_agent_dir_from(Path::new("/home/tester"), Some("/elsewhere/omp-agent")),
-            PathBuf::from("/elsewhere/omp-agent")
+            omp_agent_dir_from(Path::new("/home/tester"), elsewhere.to_str()),
+            elsewhere
         );
+    }
+
+    /// Pi expands `~` itself (`getAgentDir` → `expandTildePath`); lean-ctx
+    /// must name the same dir, and never resolve the override against its own
+    /// working directory (a `./~/pi-agent/AGENTS.md` inside a project repo).
+    #[test]
+    fn agent_dir_override_expands_tilde_and_refuses_relative_paths() {
+        let home = std::env::temp_dir().join("tester");
+        assert_eq!(pi_agent_dir_from(&home, Some("~")), home);
+        assert_eq!(
+            pi_agent_dir_from(&home, Some("~/pi-agent")),
+            home.join("pi-agent")
+        );
+        assert_eq!(
+            omp_agent_dir_from(&home, Some("~/omp-agent")),
+            home.join("omp-agent")
+        );
+        // Pi's `normalizePath` treats `~\\` as `~/` on Windows only.
+        assert_eq!(home_relative_part("~\\pi-agent", true), Some("pi-agent"));
+        assert_eq!(home_relative_part("~\\pi-agent", false), None);
+        assert_eq!(home_relative_part("~/pi-agent", false), Some("pi-agent"));
+        for relative in ["pi-agent", "./pi-agent", "~other/pi-agent"] {
+            assert_eq!(
+                pi_agent_dir_from(&home, Some(relative)),
+                home.join(".pi/agent"),
+                "{relative}"
+            );
+        }
     }
 
     #[test]
@@ -630,5 +806,20 @@ mod omp_path_tests {
         assert_eq!(omp_mcp_path(home).parent(), omp_agents_path(home).parent());
         assert_eq!(omp_mcp_path(home).file_name().unwrap(), "mcp.json");
         assert_eq!(omp_agents_path(home).file_name().unwrap(), "AGENTS.md");
+    }
+
+    #[test]
+    fn stock_pi_agent_dir_stays_apart_from_omp_and_honours_the_override() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            pi_agent_dir_from(home, None),
+            PathBuf::from("/home/tester/.pi/agent")
+        );
+        assert_ne!(
+            pi_agent_dir_from(home, None),
+            omp_agent_dir_from(home, None)
+        );
+        let elsewhere = std::env::temp_dir().join("elsewhere/pi-agent");
+        assert_eq!(pi_agent_dir_from(home, elsewhere.to_str()), elsewhere);
     }
 }

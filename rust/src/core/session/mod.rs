@@ -11,6 +11,7 @@ pub mod playbook;
 mod save_outcome;
 mod slot;
 mod state;
+pub mod taint;
 pub(crate) use journal::AttachSessionJournalV1;
 #[cfg(any(test, feature = "test-support"))]
 /// `TaskInfo.intent` of a task inferred from the working tree (tests).
@@ -22,6 +23,13 @@ pub use state::{extract_session_facts, is_auto_task_intent};
 mod types;
 pub(crate) use paths::{EngineSessionId, parse_engine_session_id};
 
+/// Whether `id` has the shape of a session id this Engine generates
+/// (`YYYYMMDD-HHMMSSu<µs>p<pid>s<n>`, or the legacy `-` form): other crates
+/// use it to refuse caller-chosen labels where only real sessions count.
+pub fn is_engine_session_id(id: &str) -> bool {
+    parse_engine_session_id(id).is_some()
+}
+
 pub use playbook::{DeltaOutcome, EntryKind, Playbook, PlaybookEntry};
 pub use slot::{SessionSlot, SharedSession};
 pub use types::{
@@ -32,9 +40,9 @@ pub use types::{
 
 #[cfg(test)]
 mod tests {
-    use super::paths::{extract_cd_target, sessions_dir};
+    use super::paths::sessions_dir;
     use super::types::*;
-    use chrono::{Duration, Utc};
+    use lean_ctx_time::{Duration, UtcDateTime};
 
     /// Bypass path "memory": findings and decisions the agent records are
     /// recalled into later context, so a credential never enters them.
@@ -135,34 +143,6 @@ mod tests {
         crate::test_env::remove_var("LEAN_CTX_TCC_STANDALONE");
     }
 
-    /// #707: an explicit, jail-accepted `cwd` param must persist as the live
-    /// shell cwd — worktree switches arrive as `cwd` params, not `cd`
-    /// commands, and the divergence check in path resolution reads
-    /// `shell_cwd`. Relative or nonexistent paths are ignored.
-    #[test]
-    fn note_explicit_cwd_persists_absolute_dirs_only() {
-        let tmp = std::env::temp_dir().join(format!("lc_707_cwd_{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        let mut session = SessionState::new();
-        session.note_explicit_cwd(&tmp.to_string_lossy());
-        let noted = session.shell_cwd.clone().expect("cwd should persist");
-        // Canonicalized (macOS /tmp → /private/tmp), so compare canonical forms.
-        assert_eq!(
-            noted,
-            crate::core::pathutil::safe_canonicalize_or_self(&tmp)
-                .to_string_lossy()
-                .to_string()
-        );
-
-        session.note_explicit_cwd("relative/dir");
-        assert_eq!(session.shell_cwd.as_deref(), Some(noted.as_str()));
-        session.note_explicit_cwd(&tmp.join("does-not-exist").to_string_lossy());
-        assert_eq!(session.shell_cwd.as_deref(), Some(noted.as_str()));
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
     /// #717: the 5-change batch alone left slowly-ticking sessions invisible
     /// to the dashboard. First change on a fresh in-memory session flushes
     /// immediately; afterwards the time-based trigger fires once a change is
@@ -223,12 +203,12 @@ mod tests {
         let _data = crate::core::data_dir::isolated_data_dir();
         let mut older = SessionState::new();
         older.id = "older".to_string();
-        older.updated_at = Utc::now() - Duration::days(1);
+        older.updated_at = UtcDateTime::now() - Duration::days(1);
         older.save().unwrap();
 
         let mut newer = SessionState::new();
         newer.id = "newer".to_string();
-        newer.updated_at = Utc::now();
+        newer.updated_at = UtcDateTime::now();
         newer.save().unwrap();
         assert_eq!(
             SessionState::load_global_latest_pointer().unwrap().id,
@@ -252,48 +232,6 @@ mod tests {
 
         assert_eq!(err, "invalid session id");
         assert!(outside.exists());
-    }
-
-    #[test]
-    fn extract_cd_absolute_path() {
-        let result = extract_cd_target("cd /usr/local/bin", "/home/user");
-        assert_eq!(result, Some("/usr/local/bin".to_string()));
-    }
-
-    #[test]
-    fn extract_cd_relative_path() {
-        let result = extract_cd_target("cd subdir", "/home/user");
-        assert_eq!(result, Some("/home/user/subdir".to_string()));
-    }
-
-    #[test]
-    fn extract_cd_with_chained_command() {
-        let result = extract_cd_target("cd /tmp && ls", "/home/user");
-        assert_eq!(result, Some("/tmp".to_string()));
-    }
-
-    #[test]
-    fn extract_cd_with_semicolon() {
-        let result = extract_cd_target("cd /tmp; ls", "/home/user");
-        assert_eq!(result, Some("/tmp".to_string()));
-    }
-
-    #[test]
-    fn extract_cd_parent_dir() {
-        let result = extract_cd_target("cd ..", "/home/user/project");
-        assert_eq!(result, Some("/home/user/project/..".to_string()));
-    }
-
-    #[test]
-    fn extract_cd_no_cd_returns_none() {
-        let result = extract_cd_target("ls -la", "/home/user");
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn extract_cd_bare_cd_goes_home() {
-        let result = extract_cd_target("cd", "/home/user");
-        assert!(result.is_some());
     }
 
     #[test]

@@ -42,7 +42,9 @@ impl ProcessTree {
     /// A job that cannot be created or assigned is not fatal: the command still
     /// runs, and [`ProcessTree::kill`] falls back to `taskkill /T`. A child that
     /// cannot be resumed is killed and reported, never left suspended.
-    pub(crate) fn start(child: &mut Child) -> Result<Self, String> {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn start(child: &mut Child) -> Result<Self, String> {
         #[cfg(windows)]
         {
             let job = match job::ProcessJob::assign(child) {
@@ -92,11 +94,12 @@ impl ProcessTree {
     ///
     /// On Unix the child must lead its own process group (`setsid` or
     /// `process_group(0)`), which makes its pid the group id.
-    pub(crate) fn kill(&self, child: &mut Child) {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn kill(&self, child: &mut Child) {
         #[cfg(unix)]
         {
-            let pgid = child.id() as libc::pid_t;
-            if pgid > 0 {
+            if let Ok(pgid) = crate::ipc::process::group_target(child.id()) {
                 // SAFETY: killpg is a plain syscall; a stale group yields ESRCH.
                 unsafe { libc::killpg(pgid, libc::SIGKILL) };
             }
@@ -122,7 +125,9 @@ impl ProcessTree {
     /// it does on Unix, where an exited leader leaves its group alone. Dropping
     /// a `ProcessTree` without this — lean-ctx unwinding or dying mid-command —
     /// ends the whole tree instead.
-    pub(crate) fn release(self) {
+    // pub only for lean-ctx-engine-ext; not public API
+    #[doc(hidden)]
+    pub fn release(self) {
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.release();

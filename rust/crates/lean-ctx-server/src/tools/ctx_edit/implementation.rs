@@ -150,7 +150,7 @@ pub fn record_outcome(params: &EditParams, last_mode: &str, text: &str, effect: 
             && !text.contains("already"));
     if success {
         if let Some(project_root) = crate::server::derive_project_root_from_cwd() {
-            lean_ctx::core::solution_auto_capture::capture_edit_decisions(
+            lean_ctx_ext::core::solution_auto_capture::capture_edit_decisions(
                 &project_root,
                 &params.path,
                 &params.old_string,
@@ -603,6 +603,12 @@ fn do_replace(
             lean_ctx::core::code_health::gate::GateOutcome::Allow(notice) => notice,
         };
 
+    // Pre-edit checks (unit claims, decisions): hint, or refuse when strict.
+    if let Err(e) = crate::tools::claims_gate::before_write(path, Some(args.content), &new_content)
+    {
+        return (e, CacheEffect::None);
+    }
+
     // #960: a point-in-time check, not a held lock — see
     // ensure_preimage_still_matches' doc for the residual window between
     // this check and the write below.
@@ -837,6 +843,11 @@ fn handle_create(
             return (e, CacheEffect::None);
         }
         preimage = Some(pre);
+    }
+
+    let before = preimage.as_ref().map(|pre| pre.text.as_str());
+    if let Err(e) = crate::tools::claims_gate::before_write(path, before, content) {
+        return (e, CacheEffect::None);
     }
 
     if let Some(parent) = path.parent()

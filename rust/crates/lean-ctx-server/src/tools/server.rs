@@ -100,8 +100,8 @@ pub struct LeanCtxServer {
     /// `coder`) into a context engine.
     pub(crate) presence_role: Arc<RwLock<Option<String>>>,
     pub client_name: Arc<RwLock<String>>,
-    pub autonomy: Arc<lean_ctx::core::autonomy::AutonomyState>,
-    pub loop_detector: Arc<RwLock<lean_ctx::core::loop_detection::LoopDetector>>,
+    pub autonomy: Arc<lean_ctx_ext::core::autonomy::AutonomyState>,
+    pub loop_detector: Arc<RwLock<lean_ctx_ext::core::loop_detection::LoopDetector>>,
     pub workflow: Arc<RwLock<Option<lean_ctx::core::workflow::WorkflowRun>>>,
     pub ledger: Arc<RwLock<lean_ctx::core::context_ledger::ContextLedger>>,
     pub pipeline_stats: Arc<RwLock<lean_ctx::core::pipeline::PipelineStats>>,
@@ -120,6 +120,9 @@ pub struct LeanCtxServer {
     /// The user's answers to shell approval prompts in this session.
     pub(crate) shell_approvals: Arc<crate::server::shell_approval::ShellApprovalState>,
     pub(crate) has_client_roots: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once the client handshake ran: by `initialize`, or from the first
+    /// request of a stateless client that sends none (rc3-49).
+    pub(crate) handshake: Arc<tokio::sync::OnceCell<()>>,
     pub(crate) roots_resolved: Arc<std::sync::atomic::AtomicBool>,
     /// Failed `roots/list` attempts (GH #694): transient failures re-arm
     /// `roots_resolved` until a small budget is exhausted.
@@ -127,11 +130,15 @@ pub struct LeanCtxServer {
     pub(crate) bm25_cache:
         Arc<std::sync::Mutex<Option<lean_ctx::core::bm25_cache::Bm25CacheEntry>>>,
     pub(crate) _eviction_target: Arc<lean_ctx::core::eviction_orchestrator::EvictionOrchestrator>,
-    pub(crate) progress_sender: crate::server::progress::SharedProgressSender,
     pub(crate) last_tools_config_hash: Arc<std::sync::atomic::AtomicU64>,
     /// Current IDE interaction mode (Agent/Plan). Updated from `_meta.interactionMode`
     /// on each tool call; controls tool visibility and destructive-tool guards.
     pub(crate) interaction_mode: Arc<std::sync::atomic::AtomicU8>,
+    /// Serializes project adoption from a tool path (`pathjail_autobind`);
+    /// `true` once this session adopted a project, which an unbound session
+    /// does at most once. An async mutex: no poisoning, so it cannot fail
+    /// open, and a queued call re-resolves against the root the winner bound.
+    pub(crate) autobind: Arc<tokio::sync::Mutex<bool>>,
 }
 
 pub use lean_ctx::core::protocol::ToolCallRecord;

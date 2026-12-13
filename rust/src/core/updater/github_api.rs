@@ -10,7 +10,7 @@ pub(super) fn github_token() -> Option<String> {
 /// GitHub sent one (`x-ratelimit-reset`, Unix seconds).
 pub(super) fn rate_limit_message(reset: Option<i64>, authenticated: bool, now: i64) -> String {
     let when = reset
-        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .and_then(|seconds| lean_ctx_time::UtcDateTime::from_timestamp(seconds, 0))
         .map(|at| {
             let minutes = ((at.timestamp() - now).max(0) + 59) / 60;
             format!(
@@ -39,4 +39,19 @@ pub(crate) fn github_api_json(url: &str) -> Result<serde_json::Value, String> {
     }
     let _ = (github_token(), rate_limit_message(None, false, 0));
     Err("GitHub API network access is disabled in destinationworks air-gapped build".to_string())
+}
+
+#[cfg(test)]
+mod airgap_tests {
+    use super::*;
+
+    #[test]
+    fn github_api_never_opens_a_connection_and_never_reads_tokens() {
+        // Air-gapped build: no token is read from the environment and the
+        // call fails locally, before any network access.
+        assert!(github_token().is_none());
+        let err = github_api_json("https://api.github.com/repos/yvgude/lean-ctx/releases/latest")
+            .unwrap_err();
+        assert!(err.contains("air-gapped"), "{err}");
+    }
 }

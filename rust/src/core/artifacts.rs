@@ -231,10 +231,12 @@ mod tests {
 
         write_registry(
             project.path(),
-            &format!(
-                r#"{{"artifacts":[{{"name":"vault","path":"{}","description":"notes"}}]}}"#,
-                vault.display()
-            ),
+            // Serialized, not spliced: a Windows path (`C:\Users\...`) is
+            // full of backslashes that are invalid JSON escapes (#2214).
+            &serde_json::json!({
+                "artifacts": [{"name": "vault", "path": vault, "description": "notes"}]
+            })
+            .to_string(),
         );
 
         // Without an allow-list entry the external path is rejected by the jail.

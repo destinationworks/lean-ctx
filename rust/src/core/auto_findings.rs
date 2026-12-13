@@ -22,7 +22,7 @@ const MAX_SUMMARY_LEN: usize = 120;
 /// knowledge, so they never become durable facts. Failures, test and build
 /// results stay findings. Matching the producer's own formats also catches the
 /// records older sessions still carry.
-pub(crate) fn is_activity_record(summary: &str) -> bool {
+pub fn is_activity_record(summary: &str) -> bool {
     if let Some(rest) = summary.strip_prefix("Read ") {
         let head = rest.split_once(" — ").map_or(rest, |(head, _)| head);
         let (path, tail) = head
@@ -879,12 +879,12 @@ mod tests {
     #[test]
     fn session_watermark_filters_old_findings() {
         use crate::core::session::SessionState;
-        use chrono::Utc;
+        use lean_ctx_time::UtcDateTime;
 
         let mut session = SessionState::new();
         session.add_finding(Some("old.rs"), None, "old finding");
 
-        let watermark = Utc::now();
+        let watermark = UtcDateTime::now();
         session.last_consolidate_ts = Some(watermark);
 
         std::thread::sleep(std::time::Duration::from_millis(10));

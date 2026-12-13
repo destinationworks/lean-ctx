@@ -47,6 +47,7 @@ fn configured_triage_url() -> Result<String, String> {
 fn install_triage() -> Result<(), String> {
     let path = triage_path()?;
     let url = configured_triage_url()?;
+    lean_ctx::core::airgap::check_url(&url, "model download")?;
     let agent = lean_ctx::core::http_client::ureq_agent_with_timeouts(
         Some(std::time::Duration::from_secs(10)),
         Some(std::time::Duration::from_secs(30)),

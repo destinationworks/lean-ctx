@@ -40,7 +40,17 @@ import { loadPiConfig, resolvePiShellPath, resolveSuppressedBuiltins } from "./c
 import { posixSafeEnv } from "./env.js";
 import { classifySearchExit, innerTimeoutEnv, sanitizeExtraEnv } from "./exec-result.js";
 import { withFooter } from "./footer.js";
+import { notifyLensRead } from "./lens-read-bridge.js";
+import { lastReadFallback, readViaBridge } from "./bridge-read.js";
 import { boundReadOutput, READ_OUTPUT_MAX_BYTES, READ_OUTPUT_MAX_LINES } from "./read-output.js";
+import {
+  agentsRulesBlockPresent,
+  GUIDANCE_CUSTOM_TYPE,
+  guidanceNote,
+  hasGuidanceNote,
+  preferGuidelines,
+  skillsSectionFallback,
+} from "./guidance.js";
 
 const BRIDGE_STARTUP_TIMEOUT_MS = 10_000;
 
@@ -326,6 +336,46 @@ export default async function (pi: ExtensionAPI) {
     });
   }
 
+  // Default guidance (additive): every builtin stays registered. Registered
+  // after the suppression handler so getActiveTools() already reflects it.
+  // The note goes out once per session transcript — a resumed, forked or
+  // reloaded session already carries it — and waits for the next user prompt
+  // instead of starting a turn.
+  const prefer = (tool: Parameters<typeof preferGuidelines>[0]) =>
+    preferGuidelines(tool, PI_CONFIG.guidance, suppressedBuiltins);
+  if (PI_CONFIG.guidance) {
+    pi.on("session_start", (_event, ctx) => {
+      try {
+        if (hasGuidanceNote(ctx.sessionManager.getBranch())) return;
+        // One rules channel per host (A3): when `lean-ctx setup` put the rules
+        // block into Pi's AGENTS.md, that block already steers the agent.
+        if (agentsRulesBlockPresent(process.env, homedir())) return;
+        const note = guidanceNote(pi.getActiveTools());
+        if (!note) return;
+        pi.sendMessage(
+          { customType: GUIDANCE_CUSTOM_TYPE, content: note, display: false },
+          { deliverAs: "nextTurn" },
+        );
+      } catch {
+        // Guidance is best-effort; a host without these APIs keeps working.
+      }
+    });
+  }
+
+  // Pi drops its <skills> prompt section when neither `read` nor `bash` is
+  // selected, which is always the case in replace mode (#2260). Put it back,
+  // naming ctx_read as the loader. A no-op whenever Pi renders it itself.
+  pi.on("before_agent_start", (event) => {
+    try {
+      const options = event.systemPromptOptions;
+      if (!options?.sections) return;
+      const section = skillsSectionFallback(options);
+      if (section) options.sections.skills = section;
+    } catch {
+      // Best-effort; an older Pi without systemPromptOptions keeps working.
+    }
+  });
+
   // Declared up-front so the ctx_read handler (registered below) can route
   // through the embedded bridge once it connects. Assigned after the tools are
   // registered (the bridge is started at the end of this function).
@@ -442,6 +492,7 @@ export default async function (pi: ExtensionAPI) {
     promptSnippet: "Run shell commands (not for file reading — use ctx_read)",
     promptGuidelines: [
       "Use ctx_shell only for commands with side effects: build, test, install, git, run scripts.",
+      ...prefer("ctx_shell"),
     ],
     parameters: bashSchemaWithRaw,
     renderCall(args, theme) {
@@ -525,6 +576,7 @@ export default async function (pi: ExtensionAPI) {
     promptGuidelines: [
       "Use ctx_read to inspect file contents instead of cat or less.",
       "Use mode=full if you need the complete file content.",
+      ...prefer("ctx_read"),
     ],
     parameters: readSchema,
     renderCall(args, theme, context) {
@@ -603,25 +655,25 @@ export default async function (pi: ExtensionAPI) {
         const mode = `lines:${startLine}-${endLine}`;
         // Route line-range reads through the bridge too, so re-reading the same
         // slice hits the session cache instead of re-spawning a CLI per call (#361).
-        if (mcpBridge) {
-          try {
-            const bridged = await mcpBridge.callTool("ctx_read", { path: absolutePath, mode, ...(forceFresh ? { fresh: true } : {}) }, signal);
-            const bridgedText = bridged.content.map((block) => block.text).join("");
-            const originalSlice = await readSlice(absolutePath, startOffset, params.limit);
-            const decorated = withFooter(bridgedText, { originalText: originalSlice.text, always: true, preferEstimate: true, suppressIfNoSaving: true });
-            return boundedReadResult(decorated.text, { path: absolutePath, lines: originalSlice.lines, source: "lean-ctx-bridge", mode, compression: decorated.stats });
-          } catch (err) {
-            console.error(`[pi-lean-ctx] ctx_read(${mode}) bridge call failed, falling back to CLI: ${err}`);
-          }
+        // The file is read outside the bridge call: a missing path is the
+        // tool's error for the transcript, not a bridge failure (#2256).
+        const bridgedText = await readViaBridge(mcpBridge, { path: absolutePath, mode, ...(forceFresh ? { fresh: true } : {}) }, signal);
+        if (bridgedText !== undefined) {
+          const originalSlice = await readSlice(absolutePath, startOffset, params.limit);
+          const decorated = withFooter(bridgedText, { originalText: originalSlice.text, always: true, preferEstimate: true, suppressIfNoSaving: true });
+          notifyLensRead(absolutePath, startOffset, params.limit);
+          return boundedReadResult(decorated.text, { path: absolutePath, lines: originalSlice.lines, source: "lean-ctx-bridge", mode, compression: decorated.stats });
         }
         const args = ["read", absolutePath, "-m", mode, ...(forceFresh ? ["--fresh"] : [])];
         try {
           const output = await execLeanCtx(pi, args, { signal });
           const originalSlice = await readSlice(absolutePath, startOffset, params.limit);
           const decorated = withFooter(output, { originalText: originalSlice.text, always: true, preferEstimate: true, suppressIfNoSaving: true });
+          notifyLensRead(absolutePath, startOffset, params.limit);
           return boundedReadResult(decorated.text, { path: absolutePath, lines: originalSlice.lines, source: "lean-ctx", mode, compression: decorated.stats });
         } catch {
           const sliced = await readSlice(absolutePath, startOffset, params.limit);
+          notifyLensRead(absolutePath, startOffset, params.limit);
           return {
             content: [{ type: "text", text: sliced.text }],
             details: { path: absolutePath, lines: sliced.lines, source: "local-slice-fallback", truncated: sliced.truncated },
@@ -646,30 +698,27 @@ export default async function (pi: ExtensionAPI) {
       // CEP session (counted by `lean-ctx gain`). The one-shot CLI path below
       // spawns a fresh `lean-ctx read` per call and therefore cannot cache
       // across calls — it is used when the bridge is unavailable or errors.
-      if (mcpBridge) {
-        try {
-          const bridged = await mcpBridge.callTool(
-            "ctx_read",
-            { path: absolutePath, mode, ...(wantsFresh ? { fresh: true } : {}) },
-            signal,
-          );
-          const bridgedText = bridged.content.map((block) => block.text).join("");
-          const originalText = await readFile(absolutePath, "utf8");
-          const decorated = withFooter(bridgedText, { originalText, always: true, preferEstimate: true, suppressIfNoSaving: true });
-          return boundedReadResult(
-            decorated.text,
-            { path: absolutePath, source: "lean-ctx-bridge", mode, compression: decorated.stats },
-            verbatimSource ? originalText : undefined,
-          );
-        } catch (err) {
-          console.error(`[pi-lean-ctx] ctx_read bridge call failed, falling back to CLI: ${err}`);
-        }
+      const bridgedText = await readViaBridge(
+        mcpBridge,
+        { path: absolutePath, mode, ...(wantsFresh ? { fresh: true } : {}) },
+        signal,
+      );
+      if (bridgedText !== undefined) {
+        const originalText = await readFile(absolutePath, "utf8");
+        const decorated = withFooter(bridgedText, { originalText, always: true, preferEstimate: true, suppressIfNoSaving: true });
+        notifyLensRead(absolutePath);
+        return boundedReadResult(
+          decorated.text,
+          { path: absolutePath, source: "lean-ctx-bridge", mode, compression: decorated.stats },
+          verbatimSource ? originalText : undefined,
+        );
       }
 
       const args = ["read", absolutePath, "-m", mode, ...(wantsFresh ? ["--fresh"] : [])];
       const output = await execLeanCtx(pi, args, { signal });
       const originalText = await readFile(absolutePath, "utf8");
       const decorated = withFooter(output, { originalText, always: true, preferEstimate: true, suppressIfNoSaving: true });
+      notifyLensRead(absolutePath);
 
       return boundedReadResult(
         decorated.text,
@@ -693,6 +742,7 @@ export default async function (pi: ExtensionAPI) {
     label: "ctx_ls",
     description: "List a directory. Prefer over native ls (compact, summarized). `path` is required — pass the directory you are working in. Use limit to reduce output size.",
     promptSnippet: "List directory contents",
+    promptGuidelines: prefer("ctx_ls"),
     parameters: lsSchema,
     renderCall(args, theme, context) {
       return nativeLsTool.renderCall
@@ -717,6 +767,7 @@ export default async function (pi: ExtensionAPI) {
     label: "ctx_find",
     description: "Find files by glob. Prefer over native find/fd (gitignore-aware). `path` is required — pass the directory you are working in. Use limit to reduce output size.",
     promptSnippet: "Find files by glob pattern",
+    promptGuidelines: prefer("ctx_find"),
     parameters: findSchema,
     renderCall(args, theme, context) {
       return nativeFindTool.renderCall
@@ -756,6 +807,7 @@ export default async function (pi: ExtensionAPI) {
     label: "ctx_grep",
     description: "Search code. Prefer over native Grep/ripgrep (compact, ranked). `path` is required — pass the directory you are working in. Use limit to cap matches, context for surrounding lines.",
     promptSnippet: "Search file contents for patterns",
+    promptGuidelines: prefer("ctx_grep"),
     parameters: grepSchema,
     renderCall(args, theme, context) {
       return nativeGrepTool.renderCall
@@ -912,11 +964,13 @@ export default async function (pi: ExtensionAPI) {
         localTools: localToolNames,
       }, {
         onSchemasDiscovered: (tools) => {
+          // Discovery can run during a tool call, so no console output here
+          // (#2256). The cache only speeds up the next start; a failed write
+          // means that start discovers the schemas again.
           try {
             writeMcpSchemaCache(cachePath, cacheKey, tools);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            console.error(`[pi-lean-ctx] MCP schema cache refresh failed: ${msg}`);
+          } catch {
+            // ignored, see above
           }
         },
       })
@@ -1042,6 +1096,10 @@ export default async function (pi: ExtensionAPI) {
         }
         if (status.lastError) {
           lines.push(`Last bridge error: ${status.lastError}`);
+        }
+        const readFallback = lastReadFallback();
+        if (readFallback) {
+          lines.push(`Last read fallback: ${readFallback}`);
         }
       }
 

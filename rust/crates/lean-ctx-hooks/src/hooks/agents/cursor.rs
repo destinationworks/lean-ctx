@@ -52,6 +52,12 @@ fn ensure_observe_hook(
     let Some(entries) = arr.as_array_mut() else {
         return;
     };
+    // An unquoted binary path with a space never runs; replace it.
+    entries.retain(|e| {
+        !e.get("command")
+            .and_then(|c| c.as_str())
+            .is_some_and(crate::hooks::is_split_hook_command)
+    });
     let already = entries.iter().any(|e| {
         e.get("command")
             .and_then(|c| c.as_str())
@@ -104,6 +110,10 @@ fn merge_cursor_hooks(existing: &mut serde_json::Value, rewrite_cmd: &str, redir
         "Read|Grep|Glob",
         redirect_cmd,
     );
+    // A native write must not reconfigure LeanCTX or the host's hooks.
+    let write_guard_cmd = rewrite_cmd.replace("hook rewrite", "hook write-guard");
+    let write_matcher = super::governor_hosts::CURSOR_WRITE_MATCHER;
+    ensure_pretooluse_hook(pre_arr, &[write_matcher], write_matcher, &write_guard_cmd);
 
     // Observe hooks — only essential ones (#1200). postToolUse caused
     // Cursor to append hook stdout to edited files, corrupting source code.
@@ -289,7 +299,7 @@ pub(crate) fn install_cursor_deny_hook(_global: bool) {
         return;
     };
     let binary = resolve_hook_command_binary();
-    let deny_cmd = format!("{binary} hook deny");
+    let deny_cmd = crate::hooks::hook_shell_command(&binary, "deny");
 
     let hooks_json = home.join(".cursor").join("hooks.json");
     let mut existing = match read_agent_json_config(&hooks_json, "cursor") {
@@ -359,8 +369,8 @@ pub(crate) fn install_cursor_deny_hook(_global: bool) {
 
 pub(crate) fn install_cursor_hook_config(home: &std::path::Path) {
     let binary = resolve_hook_command_binary();
-    let rewrite_cmd = format!("{binary} hook rewrite");
-    let redirect_cmd = format!("{binary} hook redirect");
+    let rewrite_cmd = crate::hooks::hook_shell_command(&binary, "rewrite");
+    let redirect_cmd = crate::hooks::hook_shell_command(&binary, "redirect");
 
     let hooks_json = home.join(".cursor").join("hooks.json");
     let mut existing = match read_agent_json_config(&hooks_json, "cursor") {
@@ -442,6 +452,12 @@ mod tests {
         assert!(pre.iter().any(|e| {
             e.get("matcher").and_then(|m| m.as_str()) == Some("Read|Grep|Glob")
                 && e.get("command").and_then(|c| c.as_str()) == Some("/new/bin hook redirect")
+        }));
+        // Native writes route through the write guard (k4).
+        assert!(pre.iter().any(|e| {
+            e.get("matcher").and_then(|m| m.as_str())
+                == Some(super::super::governor_hosts::CURSOR_WRITE_MATCHER)
+                && e.get("command").and_then(|c| c.as_str()) == Some("/new/bin hook write-guard")
         }));
     }
 

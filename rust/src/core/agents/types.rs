@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use lean_ctx_time::UtcDateTime;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -13,7 +13,7 @@ pub struct AgentRegistry {
     pub logical_sessions: Vec<LogicalSessionPresence>,
     #[serde(default)]
     pub logical_session_telemetry_seen: bool,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: UtcDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -21,8 +21,8 @@ pub struct LogicalSessionPresence {
     pub source: String,
     pub workspace: String,
     pub session_id: String,
-    pub opened_at: DateTime<Utc>,
-    pub last_heartbeat: DateTime<Utc>,
+    pub opened_at: UtcDateTime,
+    pub last_heartbeat: UtcDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,8 +31,8 @@ pub struct AgentEntry {
     pub agent_type: String,
     pub role: Option<String>,
     pub project_root: String,
-    pub started_at: DateTime<Utc>,
-    pub last_active: DateTime<Utc>,
+    pub started_at: UtcDateTime,
+    pub last_active: UtcDateTime,
     pub pid: u32,
     /// PID alone is not an identity: operating systems reuse it. The immutable
     /// process start marker prevents a retired MCP record from becoming "live"
@@ -45,6 +45,13 @@ pub struct AgentEntry {
     pub durable_identity_id: Option<String>,
     pub status: AgentStatus,
     pub status_message: Option<String>,
+    /// The status line the agent set itself (`ctx_agent action=status`,
+    /// [`AgentRegistry::set_status_by_agent`]). LeanCTX's own lifecycle
+    /// notes ("connection closed", lease and transport states) are written
+    /// to `status_message` only, so [`AgentEntry::agent_status_line`] tells
+    /// the two apart without matching their text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status_message: Option<String>,
     /// Present only on the presence an MCP server registers for its own
     /// connection. A transport stays listed while its process lives; worker
     /// leases (`ctx_agent`) expire independently of it.
@@ -59,6 +66,44 @@ pub struct AgentEntry {
     /// id, so its reads never consume the parent's directed messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// A subagent's copy of its parent's MCP client (the handshake of the
+    /// connection it shares), so the app running it is known even when the
+    /// app is not one LeanCTX names (`mcp-client:Zed`, rc4-39 review).
+    /// Attribution only: unlike `transport`, it never makes the subagent a
+    /// transport presence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_client: Option<TransportClient>,
+    /// The launching app's session id (`LEAN_CTX_SESSION_ID`) of the
+    /// process that registered this presence, so the app maps presences to
+    /// its sessions without walking the process tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_session_id: Option<String>,
+    /// The name people see for this presence: `ctx_agent register`'s
+    /// `name`, else the launching app's session name
+    /// (`LEAN_CTX_SESSION_NAME`). Display only, never an address or a role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+impl AgentEntry {
+    /// Whether this is only a LeanCTX MCP server's own presence: the
+    /// `context-engine` placeholder no agent stated. It is local plumbing,
+    /// never a team agent or a Cloud worker.
+    pub fn is_engine_placeholder(&self) -> bool {
+        self.role.as_deref() == Some(ENGINE_PLACEHOLDER_ROLE)
+            && self.role_source != Some(RoleSource::Declared)
+    }
+
+    /// The current status line when the agent wrote it itself, else none:
+    /// a later lifecycle note from LeanCTX (or a cleared status) replaces
+    /// `status_message` without touching `agent_status_message`, so the
+    /// two differ and nothing is returned.
+    pub fn agent_status_line(&self) -> Option<&str> {
+        match (&self.status_message, &self.agent_status_message) {
+            (Some(current), Some(own)) if current == own => Some(current.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// The host behind an MCP transport, from the `initialize` handshake.
@@ -101,6 +146,9 @@ impl TransportClient {
     }
 }
 
+/// The role an MCP server registers before any agent states one.
+pub const ENGINE_PLACEHOLDER_ROLE: &str = "context-engine";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum RoleSource {
@@ -122,11 +170,41 @@ impl RoleSource {
 /// The session role stated through the environment (`LEAN_CTX_ROLE`, then
 /// `LEAN_CTX_AGENT_ROLE`). Anything else an MCP session gets is assumed.
 pub fn declared_session_role() -> Option<String> {
-    std::env::var("LEAN_CTX_ROLE")
-        .or_else(|_| std::env::var("LEAN_CTX_AGENT_ROLE"))
-        .ok()
-        .map(|role| role.trim().to_string())
-        .filter(|role| !role.is_empty())
+    stated_roles(
+        std::env::var("LEAN_CTX_ROLE").ok().as_deref(),
+        std::env::var("LEAN_CTX_AGENT_ROLE").ok().as_deref(),
+    )
+    .session
+}
+
+/// The permission role stated through the environment: `LEAN_CTX_ROLE`
+/// only. `LEAN_CTX_AGENT_ROLE` names the agent on the bus (a host such as
+/// LeanCTX Code sets it per worker) and never chooses what tools may do.
+pub fn declared_permission_role() -> Option<String> {
+    stated_roles(std::env::var("LEAN_CTX_ROLE").ok().as_deref(), None).permission
+}
+
+/// What `LEAN_CTX_ROLE` and `LEAN_CTX_AGENT_ROLE` state, blank values unset.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StatedRoles {
+    /// The role on the bus and in presence.
+    pub session: Option<String>,
+    /// The role whose permissions apply.
+    pub permission: Option<String>,
+}
+
+pub fn stated_roles(role: Option<&str>, agent_role: Option<&str>) -> StatedRoles {
+    let clean = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let permission = clean(role);
+    StatedRoles {
+        session: permission.clone().or_else(|| clean(agent_role)),
+        permission,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -163,10 +241,10 @@ pub struct ScratchpadEntry {
     pub metadata: HashMap<String, String>,
     #[serde(default)]
     pub project_root: Option<String>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: UtcDateTime,
     pub read_by: Vec<String>,
     #[serde(default)]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<UtcDateTime>,
 }
 
 /// Metadata key under which a bus message carries its admission binding. The
@@ -202,21 +280,34 @@ pub(crate) fn request_digest(domain: &str, payload: &serde_json::Value) -> Strin
 }
 
 /// The refusal of a key reused with another request; content-free.
-pub(crate) fn request_id_conflict() -> String {
+pub fn request_id_conflict() -> String {
     "request_id was already used with a different request (idempotency conflict)".to_string()
 }
 
 /// Idempotency-key prefix of bus entries another machine's worker delivered
-/// through Hive (the relay writes them with it).
-pub const HIVE_INBOUND_KEY_PREFIX: &str = "hive:";
+/// through Cloud (the relay writes them with it).
+pub const CLOUD_INBOUND_KEY_PREFIX: &str = "cloud:";
 
 impl ScratchpadEntry {
-    /// True for an entry another machine's worker delivered through Hive: it
+    /// True for an entry another machine's worker delivered through Cloud: it
     /// is shown fenced as foreign data and never published again.
-    pub fn is_hive_inbound(&self) -> bool {
+    pub fn is_cloud_inbound(&self) -> bool {
         self.metadata
             .get(REQUEST_ID_METADATA_KEY)
-            .is_some_and(|key| key.starts_with(HIVE_INBOUND_KEY_PREFIX))
+            .is_some_and(|key| key.starts_with(CLOUD_INBOUND_KEY_PREFIX))
+    }
+
+    /// The Cloud bus address an inbound entry came from (its relay key is
+    /// `cloud:<address>:<seq>`, or `cloud:<address>:<tag>.<seq>` once the
+    /// bus is bound to a place and epoch, each maybe `@<agent>`; only the
+    /// address may hold ':'); `None` for local entries.
+    pub fn cloud_inbound_address(&self) -> Option<&str> {
+        self.metadata
+            .get(REQUEST_ID_METADATA_KEY)?
+            .strip_prefix(CLOUD_INBOUND_KEY_PREFIX)?
+            .rsplit_once(':')
+            .map(|(address, _)| address)
+            .filter(|address| !address.is_empty())
     }
 
     /// Admit `message` for the bus and return the text to store with its
@@ -268,13 +359,13 @@ impl ScratchpadEntry {
             }
             Err(withheld) => return withheld.notice(),
         };
-        // X5: a message another instance delivered through Hive is data,
+        // X5: a message another instance delivered through Cloud is data,
         // its sender and kind included (they came with it, M6).
-        if self.is_hive_inbound() {
+        if self.is_cloud_inbound() {
             use crate::core::untrusted::{UntrustedKind, wrap};
             return wrap(
                 UntrustedKind::BusMessage,
-                "hive bus",
+                "cloud bus",
                 &format!(
                     "from: {}\nkind: {}\n\n{served}",
                     self.from_agent, self.category
@@ -287,3 +378,33 @@ impl ScratchpadEntry {
 
 #[cfg(test)]
 mod lineage_tests;
+
+#[cfg(test)]
+mod stated_role_tests {
+    use super::{StatedRoles, stated_roles};
+
+    #[test]
+    fn a_bus_name_is_a_session_role_but_never_a_permission_role() {
+        assert_eq!(
+            stated_roles(None, Some("reviewer")),
+            StatedRoles {
+                session: Some("reviewer".into()),
+                permission: None,
+            }
+        );
+        assert_eq!(
+            stated_roles(Some(" coder "), Some("reviewer")),
+            StatedRoles {
+                session: Some("coder".into()),
+                permission: Some("coder".into()),
+            }
+        );
+        assert_eq!(
+            stated_roles(Some("  "), Some("")),
+            StatedRoles {
+                session: None,
+                permission: None,
+            }
+        );
+    }
+}

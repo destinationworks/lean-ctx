@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use chrono::Utc;
+use lean_ctx_time::UtcDateTime;
 
 use super::{
     DIM, RST, compact_score, display_user_path, print_compact_status, shell_aliases_outcome,
@@ -17,7 +17,7 @@ pub(super) fn run_fix(opts: &DoctorFixOptions) -> Result<i32, String> {
     } else {
         let (passed, total) = compact_score();
         print_compact_status(passed, total);
-        if let Ok(path) = lean_ctx::core::setup_report::doctor_report_path() {
+        if let Ok(path) = lean_ctx_ext::core::setup_report::doctor_report_path() {
             println!("  {DIM}report saved:{RST} {}", display_user_path(&path));
         }
     }
@@ -27,19 +27,19 @@ pub(super) fn run_fix(opts: &DoctorFixOptions) -> Result<i32, String> {
 /// Run every `doctor --fix` repair step and persist the `SetupReport`, returning
 /// it without printing anything. Shared by the CLI (`run_fix`) and the dashboard
 /// fix route (#466) so both run byte-identical repair logic.
-pub(super) fn fix_report() -> Result<lean_ctx::core::setup_report::SetupReport, String> {
+pub(super) fn fix_report() -> Result<lean_ctx_ext::core::setup_report::SetupReport, String> {
     build_and_persist_fix_report(true)
 }
 
 fn build_and_persist_fix_report(
     quiet: bool,
-) -> Result<lean_ctx::core::setup_report::SetupReport, String> {
-    use lean_ctx::core::setup_report::{
+) -> Result<lean_ctx_ext::core::setup_report::SetupReport, String> {
+    use lean_ctx_ext::core::setup_report::{
         PlatformInfo, SetupItem, SetupReport, SetupStepReport, doctor_report_path,
     };
 
     let _quiet_guard = quiet.then(lean_ctx::core::runtime_flags::scoped_quiet);
-    let started_at = Utc::now();
+    let started_at = UtcDateTime::now();
     let home = dirs::home_dir().ok_or_else(|| "Cannot determine home directory".to_string())?;
 
     let mut steps: Vec<SetupStepReport> = Vec::new();
@@ -684,7 +684,7 @@ fn build_and_persist_fix_report(
     }
     steps.push(verify_step);
 
-    let finished_at = Utc::now();
+    let finished_at = UtcDateTime::now();
     let success = steps.iter().all(|s| s.ok);
 
     let report = SetupReport {

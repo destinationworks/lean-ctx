@@ -63,9 +63,33 @@ may_depend_on = ["lean-ctx-patterns"]
 name = "lean-ctx-doc"
 path = "crates/lean-ctx-doc"
 may_depend_on = []
-# New (not extracted): the doc model of docs in Hive (C0 2.2). The engine's
-# adapter is lean-ctx-hive's docs.rs (replica events in, signed writes out).
+# New (not extracted): the doc model of docs in Cloud (C0 2.2). The engine's
+# adapter is lean-ctx-cloud's docs.rs (replica events in, signed writes out).
 facade = []
+
+[[crate]]
+name = "lean-ctx-activity"
+path = "crates/lean-ctx-activity"
+may_depend_on = ["lean-ctx-fs"]
+# New (not extracted): the per-session activity stream (model, bounded
+# JSONL store, listing). The engine facade core/activity.rs supplies the data
+# dir and the redaction; hooks, MCP and ACP callers record through it.
+facade = []
+
+[[crate]]
+name = "lean-ctx-tasks"
+path = "crates/lean-ctx-tasks"
+may_depend_on = ["lean-ctx-fs"]
+# New (not extracted): local project tasks on Cloud's task model and state
+# machine, for projects linked to no vault. The adapter is lean-ctx-cloud's
+# tasks/local.rs (store directory, linked check, bus notices).
+facade = []
+
+# ---------------------------------------------------------------- above
+# Crates above the engine (they depend on it, so they are not `[[crate]]`
+# entries): lean-ctx-apps and lean-ctx-engine-ext (crate split cut 2: the
+# engine modules that nothing in the engine uses, lib `lean_ctx_ext`). The
+# engine never depends on them; CRATE_MAP.md lists them.
 
 # ---------------------------------------------------------------- scheduled
 # Order is the planned extraction order. L0 = leaf crates, L1 = foundation,
@@ -134,4 +158,3 @@ from = [
   "report", "rewrite_registry", "rules_inject", "shell", "shell_hook",
   "telemetry_transport", "terminal_ui", "test_env", "tool_defs",
 ]
-

@@ -322,6 +322,16 @@ pub fn ensure_all_background(project_root: &str) {
 /// own the threading. Requires the caller to have claimed the worker slot via
 /// [`try_claim_worker`]; releases it on exit.
 fn run_build_worker(root: &str) {
+    // The build's project is the root it indexes: its files are the
+    // project's own, not unknown stored text (pz21 §1.4), whatever the
+    // process directory of the detached worker is.
+    crate::core::policy::runtime::REQUEST_PROJECT.sync_scope(
+        std::cell::RefCell::new(Some(std::path::PathBuf::from(root))),
+        || run_build_worker_in_project(root),
+    );
+}
+
+fn run_build_worker_in_project(root: &str) {
     // Released on every exit, a panic outside the per-phase `catch_unwind`
     // included: `index build` waits for the slot without a deadline, so a slot
     // left claimed would hang the CLI instead of reporting the failure.
@@ -1056,7 +1066,7 @@ fn disk_status_for_code_graph(project_root: &str) -> DiskStatus {
 
 fn format_time(t: SystemTime) -> String {
     let secs = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let dt = chrono::DateTime::from_timestamp(secs as i64, 0);
+    let dt = lean_ctx_time::UtcDateTime::from_timestamp(secs as i64, 0);
     dt.map_or_else(
         || format!("{secs}"),
         |d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string(),

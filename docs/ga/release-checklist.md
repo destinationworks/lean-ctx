@@ -90,8 +90,26 @@ release assets, and verification commands.
   python3 scripts/check-narrative-governance.py
   ```
 
-- [ ] `CHANGELOG.md` describes the new version and user-visible changes.
+- [ ] `CHANGELOG.md` describes the new version and user-visible changes. On a
+  maintainer release branch that collects entries as `changelog.d/*.md`
+  fragments, fold them in one reviewed commit before the export, always with an
+  explicit `--date`, and review the resulting section (release notes come from
+  `## [X.Y.Z]`):
+
+  ```bash
+  python3 -I scripts/changelog-fragments.py --preview --release X.Y.Z
+  python3 -I scripts/changelog-fragments.py --write --release X.Y.Z --date YYYY-MM-DD
+  ```
 - [ ] `Cargo.toml` contains the intended version.
+- [ ] Every crates.io crate whose packaged files changed since the previous
+  release tag carries a new version (rc4-320: an unbumped crate is skipped as
+  "already published" or breaks every crate built on it). Run before tagging;
+  the tag's release gate runs it again and stops the release.
+
+  ```bash
+  python3 scripts/check-crate-version-bumps.py --tag vX.Y.Z
+  ```
+
 - [ ] The security audit is clean.
 
   ```bash
@@ -250,5 +268,23 @@ mismatch.
 - If a checksum fails, discard the downloaded asset set and fetch every asset
   again; see [Release Integrity v1](../contracts/release-integrity-v1.md).
 - If CI omits an expected platform, correct the build matrix before publishing.
+- If `Release gates (Homebrew bottles)` fails, the release stays a draft:
+  `Publish GitHub Release` and every later publishing job (crates, npm, PyPI,
+  the Homebrew tap) wait for it (owner decision 25.11. (F57): fail closed), so no release goes out whose tap
+  formula would fall back to a source build that needs Command Line Tools on
+  macOS. Fix the cause (for example a missing Cockpit bundle or signature) and
+  re-run the failed jobs of the same workflow run. Bottles are reproducible, so
+  a rerun replaces them on the draft with identical files; it never replaces
+  assets of a published release. Do not publish the draft by hand.
+- A red release run or release PR: wait until the run has completed, then
+  re-run only its failed jobs (`gh run rerun <run-id> --failed`). If that
+  rerun hangs, dispatch a fresh run instead of re-running again. Start the
+  Cockpit release only after `release.yml` has created the draft release.
+- `Release probe (aarch64-musl)` (`release-probe.yml`) builds the
+  aarch64-unknown-linux-musl release target, exactly as `release.yml` does,
+  whenever the release workflow, Cargo manifests, lock file or toolchain
+  change on `main`, and on demand. That target ran out of memory three times
+  for v3.12.12. Do not tag while the probe is red for the release commit; run
+  it with `gh workflow run release-probe.yml` when in doubt.
 - For a post-publication integrity incident, use
   [RB-05](runbook-index.md#rb-05-release-integrity-verification-failed).

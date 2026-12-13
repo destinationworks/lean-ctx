@@ -5,7 +5,11 @@ use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 
-pub(crate) struct MigrationLock(std::fs::File);
+// pub only for lean-ctx-engine-ext; not public API
+#[doc(hidden)]
+pub struct MigrationLock {
+    _guard: crate::core::file_lock::FlockGuard,
+}
 
 pub(crate) fn atomic_create_without_overwrite(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
@@ -56,47 +60,24 @@ pub(crate) fn atomic_create_without_overwrite(path: &Path, bytes: &[u8]) -> Resu
     Ok(())
 }
 
+/// Publication must fail when another writer already owns the destination.
+/// A source Defender still scans, or a destination name whose deletion is
+/// pending behind such a handle, is retried briefly instead of pausing the
+/// config migration (#2184).
 #[cfg(windows)]
 fn publish_windows_noreplace(source: &Path, destination: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-
-    let source_wide: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination_wide: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    // Deliberately omit MOVEFILE_REPLACE_EXISTING: publication must fail when
-    // another writer already owns the destination.
-    // SAFETY: both vectors own the UTF-16 buffers, include a terminating NUL,
-    // and remain alive for the duration of the call.
-    let moved = unsafe {
-        MoveFileExW(
-            source_wide.as_ptr(),
-            destination_wide.as_ptr(),
-            MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        let error = std::io::Error::last_os_error();
+    crate::core::atomic_fs::move_file_without_overwrite(source, destination).map_err(|error| {
         let _ = std::fs::remove_file(source);
-        Err(format!(
+        format!(
             "publish {} without overwrite: {error}",
             destination.display()
-        ))
-    } else {
-        Ok(())
-    }
+        )
+    })
 }
 
-impl Drop for MigrationLock {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
-    }
-}
-
-pub(crate) fn acquire(path: &Path) -> Result<MigrationLock, String> {
+// pub only for lean-ctx-engine-ext; not public API
+#[doc(hidden)]
+pub fn acquire(path: &Path) -> Result<MigrationLock, String> {
     acquire_with_timeout(path, Duration::from_secs(5))
 }
 
@@ -127,7 +108,11 @@ fn acquire_with_timeout(path: &Path, timeout: Duration) -> Result<MigrationLock,
     let deadline = Instant::now() + timeout;
     loop {
         match file.try_lock_exclusive() {
-            Ok(()) => return Ok(MigrationLock(file)),
+            Ok(()) => {
+                return Ok(MigrationLock {
+                    _guard: crate::core::file_lock::FlockGuard::from_locked(file),
+                });
+            }
             Err(error) if crate::core::file_lock::is_contended(&error) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {

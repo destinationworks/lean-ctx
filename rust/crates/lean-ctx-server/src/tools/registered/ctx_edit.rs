@@ -30,7 +30,7 @@ impl McpTool for CtxEditTool {
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File path to edit" },
+                    "path": { "type": "string", "description": "File to edit: absolute, or relative to project root (in a git worktree use absolute paths)" },
                     "old_string": { "type": "string", "description": "Text to replace (unique unless replace_all=true)" },
                     "new_string": { "type": "string", "description": "Replacement text" },
                     "replace_all": { "type": "boolean", "description": "Replace all occurrences (default false)", "default": false },
@@ -53,8 +53,17 @@ impl McpTool for CtxEditTool {
 }
 
 /// `ctx_edit`'s write path; `ctx_patch replace_unique` delegates here with
-/// `diff_artifact` set for a host that draws the diff.
+/// `diff_artifact` set for a host that draws the diff. Writes check unit
+/// claims ([`crate::tools::claims_gate`]).
 pub(crate) fn handle_edit(
+    args: &Map<String, Value>,
+    ctx: &ToolContext,
+    diff_artifact: bool,
+) -> Result<ToolOutput, ErrorData> {
+    crate::tools::claims_gate::scoped(ctx, || handle_edit_scoped(args, ctx, diff_artifact))
+}
+
+fn handle_edit_scoped(
     args: &Map<String, Value>,
     ctx: &ToolContext,
     diff_artifact: bool,
@@ -116,7 +125,7 @@ pub(crate) fn handle_edit(
             // files never block each other (issue #320). Correctness for same-file
             // edits is still guaranteed by the TOCTOU preimage guard + atomic
             // rename inside run_io.
-            let file_lock = lean_ctx::core::path_locks::per_file_lock(&path);
+            let file_lock = lean_ctx_ext::core::path_locks::per_file_lock(&path);
             let _file_guard = {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
@@ -148,7 +157,10 @@ pub(crate) fn handle_edit(
 
             // Heavy disk I/O — no global cache lock held here.
             let before = std::fs::read(&path).unwrap_or_default();
-            let (output, effect) = crate::tools::ctx_edit::run_io(&edit_params, &last_mode);
+            let (output, effect) =
+                crate::tools::edit_recovery::with_project_root(&ctx.project_root, || {
+                    crate::tools::ctx_edit::run_io(&edit_params, &last_mode)
+                });
             let written = matches!(effect, crate::tools::ctx_edit::CacheEffect::Invalidate);
             // The file already holds the requested text: nothing written, and
             // nothing failed either.
@@ -215,6 +227,10 @@ pub(crate) fn observe_mcp_edit(
     before: &[u8],
     after: &[u8],
 ) {
+    if before != after && !ctx.project_root.is_empty() {
+        // Facts anchored to this file are to verify once its code moved.
+        crate::tools::ctx_knowledge::freshness::mark_edited(&ctx.project_root, path);
+    }
     let config = lean_ctx::core::config::Config::load();
     if !config.provenance.enabled || !config.provenance.capture_mcp_edits || before == after {
         return;
@@ -259,7 +275,7 @@ pub(crate) fn observe_mcp_edit(
         })
         .unwrap_or_else(|| "mcp".to_owned());
 
-    let _ = lean_ctx::core::provenance::ProvenanceTracker::new(root).and_then(|tracker| {
+    let _ = lean_ctx_ext::core::provenance::ProvenanceTracker::new(root).and_then(|tracker| {
         tracker.observe_edit(
             tracked_path,
             tool,

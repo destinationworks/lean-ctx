@@ -9,6 +9,10 @@ use super::{Config, ConfigCacheSlot, default_shell_allowlist};
 
 const CONFIG_PROFILE_ENV: &str = "LEAN_CTX_CONFIG_PROFILE";
 
+/// Advances each time [`Config::load_arc`] builds a new value: the global or
+/// project config, the profile or the project's trust changed (#2195).
+static CONFIG_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 thread_local! {
     /// Set while the shell-security policy is merged: no environment-selected
     /// profile applies to it (`shell_policy`).
@@ -21,6 +25,14 @@ pub(super) fn without_env_profile<T>(f: impl FnOnce() -> T) -> T {
     let out = f();
     IGNORE_ENV_PROFILE.with(|c| c.set(previous));
     out
+}
+
+thread_local! {
+    /// Set while this thread persists the v4 config migration. Writing a
+    /// symlinked config whose target lies outside `$HOME` asks the config for
+    /// `allow_symlink_roots`; that load must not start the same migration
+    /// again, or the two recurse until the stack overflows (#2309).
+    static MIGRATING_ON_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn environment_config_profile() -> Option<String> {
@@ -117,6 +129,15 @@ static LAST_PARSE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 #[must_use]
 pub fn last_config_parse_error() -> Option<String> {
     LAST_PARSE_ERROR.lock().ok().and_then(|g| g.clone())
+}
+
+/// Parses a global `config.toml` document exactly as [`Config::load`] does
+/// (legacy-key migration, renamed keys, selected profile overlay) and reports
+/// the error that would make the loader fall back to defaults. `config
+/// validate` uses it so it never accepts a value the loader cannot read
+/// (gh-2283).
+pub fn check_config_document(raw: &str) -> Result<(), String> {
+    parse_config_with_profile(raw, environment_config_profile().as_deref()).map(|_| ())
 }
 
 fn record_parse_error(err: Option<String>) {
@@ -461,6 +482,13 @@ impl Config {
     /// global and project-local files are still read and content-hashed on
     /// every call (#406); only the cache payload became an `Arc`, so a cache
     /// hit is a cheap `Arc::clone`.
+    /// The config generation: it advances whenever a load sees a changed
+    /// config (content, project, profile or trust), so a cache derived from
+    /// the config can key on it instead of re-reading the config (#2195).
+    pub fn generation() -> u64 {
+        CONFIG_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn load_arc() -> Arc<Self> {
         static CACHE: Mutex<ConfigCacheSlot> = Mutex::new(None);
         Self::load_arc_with(Self::find_project_root().as_deref(), &CACHE)
@@ -521,6 +549,10 @@ impl Config {
                 )
             });
 
+        // The machine's managed configuration overlays `[cloud]` (below).
+        let managed = crate::core::config::managed::current();
+        let managed_key = crate::core::config::managed::cache_key();
+
         if let Ok(guard) = cache.lock()
             && let Some((
                 ref cfg,
@@ -528,11 +560,13 @@ impl Config {
                 ref cached_local,
                 ref cached_profile,
                 cached_trusted,
+                ref cached_managed,
             )) = *guard
             && *cached_global == global_hash
             && *cached_local == local_key
             && *cached_profile == selected_profile
             && cached_trusted == trusted
+            && *cached_managed == managed_key
         {
             note_gateway_store_ceiling(cfg);
             return Arc::clone(cfg);
@@ -578,13 +612,33 @@ impl Config {
 
         // A snapshot of defaults standing in for an unusable file must not be
         // migrated back to disk.
-        if failure.is_none() {
+        // A load nested in that migration (#2309) reads the file as it is and
+        // leaves the cache to the outer load, which finishes the migration.
+        let nested = MIGRATING_ON_DISK.with(std::cell::Cell::get);
+        if failure.is_none() && !nested {
+            /// Clears the flag however the migration ends.
+            struct Migrating;
+            impl Drop for Migrating {
+                fn drop(&mut self) {
+                    MIGRATING_ON_DISK.with(|c| c.set(false));
+                }
+            }
+            MIGRATING_ON_DISK.with(|c| c.set(true));
+            let _migrating = Migrating;
             cfg.migrate_v4_config_on_disk();
+        }
+        // Managed > Cloud floor > user config > defaults. After the on-disk
+        // migration, so the overlay never reaches the user's file.
+        if let Some(managed) = &managed {
+            managed.apply_to_cloud(&mut cfg.cloud);
         }
         // Last, so no merge step can drop it: the marker belongs to this value.
         cfg.load_failure = failure;
 
         let cfg = Arc::new(cfg);
+        if nested {
+            return cfg;
+        }
         if let Ok(mut guard) = cache.lock() {
             *guard = Some((
                 Arc::clone(&cfg),
@@ -592,8 +646,10 @@ impl Config {
                 local_key,
                 selected_profile,
                 trusted,
+                managed_key,
             ));
         }
+        CONFIG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
         note_gateway_store_ceiling(&cfg);
         cfg
@@ -1211,6 +1267,7 @@ mod telemetry_migration_tests {
         ));
     }
 
+    #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     fn legacy_opt_in_becomes_explicit_and_send_eligible() {
         let migrated = migrate_legacy_contribute_document(

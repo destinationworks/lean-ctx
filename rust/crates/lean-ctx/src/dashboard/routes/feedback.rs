@@ -175,6 +175,7 @@ mod tests {
 
     /// Both layers used to prefix the reason, so the caller was told
     /// "could not send feedback: Could not send feedback: …".
+    #[ignore = "air-gapped fork: the network, telemetry or Cloud feature this test covers is disabled"]
     #[test]
     fn an_upstream_failure_is_reported_once() {
         // The lock is not optional: `LEAN_CTX_API_URL` is process-global, and a

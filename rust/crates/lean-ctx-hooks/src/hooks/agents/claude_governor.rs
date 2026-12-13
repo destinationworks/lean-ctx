@@ -12,10 +12,11 @@
 //! pins that choice, so no later update migrates it again.
 //!
 //! What the profile writes, and nothing else:
-//! - PostToolUse `Read|Bash|Edit|…` → `hook govern` (explicit 5 s timeout);
-//!   PreCompact, PostCompact, SessionStart → `hook govern` (purge only, no
-//!   stdout); SessionEnd → `hook observe`; PostToolUse `SendMessage` →
-//!   `hook observe` (mirrors the host's direct messages to the local bus).
+//! - PostToolUse `Read|Bash|Grep|Edit|…` → `hook govern` (explicit 5 s timeout);
+//!   PreCompact, PostCompact, SessionStart → `hook govern` (purge, plus the
+//!   compaction marker on a compaction or clear; no stdout); SessionEnd →
+//!   `hook observe`; PostToolUse `SendMessage` → `hook observe` (mirrors the
+//!   host's direct messages to the local bus).
 //! - PreToolUse Bash|Read|Grep|Glob → `hook rewrite-enforce`: only security —
 //!   the allowlist wrap (#1408) and the secret-path deny of `hook redirect`;
 //!   no compression rewrites, no `cat` → `ctx_read` (owner decision O-1).
@@ -37,10 +38,11 @@ pub use lean_ctx::core::claude_host::GovernorArm;
 pub use lean_ctx::core::claude_host::is_governor_installed as is_installed;
 use lean_ctx::core::claude_host::rules_block;
 
-/// PostToolUse matcher: the governed results plus the edit tools that bump
-/// the edit epoch (they never get output).
-pub(crate) const GOVERN_POST_MATCHER: &str =
-    "Read|Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__lean-ctx__ctx_read|mcp__lean_ctx__ctx_read";
+/// PostToolUse matcher: the governed results (Grep: R6, since
+/// `hook rewrite-enforce` never shapes it) plus the edit tools that bump
+/// the edit epoch (they never get output), and Code Mode's `REPL` result
+/// with `Poll`, which delivers an async eval's settled result.
+pub(crate) const GOVERN_POST_MATCHER: &str = "Read|Bash|Grep|Edit|Write|MultiEdit|NotebookEdit|REPL|Poll|mcp__lean-ctx__ctx_read|mcp__lean_ctx__ctx_read";
 
 /// Marks an MCP entry this profile wrote, so a revert removes only its own keys.
 const ARM_MARKER_ENV: &str = "LEAN_CTX_GOVERNOR_ARM";
@@ -250,12 +252,16 @@ pub fn revert(home: &std::path::Path) -> bool {
 
 fn timed_hook(arr: &mut Vec<serde_json::Value>, matcher: &str, command: &str, timeout: u64) {
     ensure_command_hook(arr, matcher, command);
+    // Exec form (Windows, binary path with a space) keeps the action in `args`.
+    let desired = crate::hooks::claude_command_hook(command);
     let hook = arr
         .iter_mut()
         .filter(|g| g.get("matcher").and_then(|m| m.as_str()) == Some(matcher))
         .filter_map(|g| g.get_mut("hooks").and_then(|h| h.as_array_mut()))
         .flatten()
-        .find(|h| h.get("command").and_then(|c| c.as_str()) == Some(command));
+        .find(|h| {
+            h.get("command") == desired.get("command") && h.get("args") == desired.get("args")
+        });
     if let Some(obj) = hook.and_then(|h| h.as_object_mut()) {
         obj.insert("timeout".to_string(), serde_json::json!(timeout));
     }
@@ -282,9 +288,9 @@ fn apply_hooks(root: &mut serde_json::Value, binary: &str) {
     else {
         return;
     };
-    let govern = format!("{binary} hook govern");
-    let enforce = format!("{binary} hook rewrite-enforce");
-    let observe = format!("{binary} hook observe");
+    let govern = crate::hooks::hook_shell_command(&binary, "govern");
+    let enforce = crate::hooks::hook_shell_command(&binary, "rewrite-enforce");
+    let observe = crate::hooks::hook_shell_command(&binary, "observe");
     let timeout = crate::hook_handlers::GOVERN_HOST_TIMEOUT_SECS;
     // One group: `ensure_command_hook` keeps a single hook per action.
     let enforce_matcher = if cfg!(windows) {
@@ -309,6 +315,14 @@ fn apply_hooks(root: &mut serde_json::Value, binary: &str) {
         // timeout, 15 s internal fail-open): a short host timeout would let
         // a violation through unwrapped under load.
         ensure_command_hook(arr, enforce_matcher, &enforce);
+        // A native write must not reconfigure LeanCTX or the host's hooks.
+        ensure_command_hook(
+            arr,
+            super::governor_hosts::CLAUDE_WRITE_MATCHER,
+            &crate::hooks::hook_shell_command(binary, "write-guard"),
+        );
+        // write-guard stays fail-closed: it is a guard, not a rewrite.
+        super::claude::fail_open_pre_hooks(arr);
     }
     if let Some(arr) = event_array(hooks, "PostToolUse") {
         timed_hook(arr, GOVERN_POST_MATCHER, &govern, timeout);
@@ -432,6 +446,31 @@ mod tests {
         }
     }
 
+    /// Discord report (3.12.5, Windows without Git Bash): write-guard was the
+    /// one governor hook written with an unquoted binary, so PowerShell split
+    /// `…/Author Software/…/lean-ctx.exe` at the space.
+    #[test]
+    fn every_pre_tool_hook_quotes_a_spaced_binary() {
+        let binary = "C:/Users/u/AppData/Local/Author Software/bin/lean-ctx.exe";
+        let mut root = serde_json::json!({});
+        apply_hooks(&mut root, binary);
+        let commands: Vec<String> = root["hooks"]["PreToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().unwrap().clone())
+            .map(|h| h["command"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!commands.is_empty());
+        for command in commands {
+            // Exec form on Windows names the program alone; shell form quotes it.
+            assert!(
+                command == binary || command.starts_with(&format!("\"{binary}\" hook ")),
+                "unquoted spaced binary: {command}"
+            );
+        }
+    }
+
     fn home_with_standard_setup() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
         super::super::install_claude_hook_config(home.path());
@@ -476,6 +515,7 @@ mod tests {
             ("PostToolUse", "hook observe", t),
             ("PreCompact", "hook govern", t),
             ("PreToolUse", "hook rewrite-enforce", None),
+            ("PreToolUse", "hook write-guard", None),
             ("SessionEnd", "hook observe", t),
             ("SessionStart", "hook govern", t),
         ]
@@ -493,6 +533,23 @@ mod tests {
             .collect();
         assert_eq!(mirror.len(), 1, "one SendMessage group");
         assert_eq!(mirror[0]["hooks"][0]["command"], "lean-ctx hook observe");
+        // Seamit bench: `hook rewrite-enforce` never shapes a native Grep, so
+        // its result must reach `hook govern` (R6) or it is never shaped.
+        let govern_matchers: Vec<String> = settings(home.path())["hooks"]["PostToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["hooks"][0]["command"] == "lean-ctx hook govern")
+            .map(|g| g["matcher"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(govern_matchers.len(), 1, "one govern group");
+        for tool in ["Bash", "Grep", "Read"] {
+            assert!(
+                govern_matchers[0].split('|').any(|t| t == tool),
+                "{tool} governed: {}",
+                govern_matchers[0]
+            );
+        }
 
         // Idempotent: a second install changes nothing.
         let before = std::fs::read_to_string(settings_path(home.path())).unwrap();
@@ -502,6 +559,52 @@ mod tests {
             std::fs::read_to_string(settings_path(home.path())).unwrap(),
             before
         );
+    }
+
+    /// An install from before R6 has the govern group under the old matcher
+    /// (no Grep). Re-installing or refreshing moves the hook to the new
+    /// matcher instead of adding a second govern group.
+    #[test]
+    fn upgrade_rewrites_the_old_govern_matcher_without_duplicating() {
+        let _env = TestEnv::new();
+        let home = home_with_standard_setup();
+        install(home.path(), GovernorArm::NoMcp);
+        let old_matcher = GOVERN_POST_MATCHER.replace("|Grep", "");
+        assert_ne!(old_matcher, GOVERN_POST_MATCHER);
+        let path = settings_path(home.path());
+        let mut root = settings(home.path());
+        for g in root["hooks"]["PostToolUse"].as_array_mut().unwrap() {
+            if g["matcher"] == GOVERN_POST_MATCHER {
+                g["matcher"] = serde_json::json!(old_matcher);
+            }
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+
+        for upgrade in [refresh as fn(&std::path::Path), |h| {
+            install(h, GovernorArm::NoMcp);
+        }] {
+            upgrade(home.path());
+            let groups = settings(home.path())["hooks"]["PostToolUse"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let govern: Vec<_> = groups
+                .iter()
+                .filter(|g| {
+                    g["hooks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|h| h["command"] == "lean-ctx hook govern")
+                })
+                .collect();
+            assert_eq!(govern.len(), 1, "one govern group: {groups:?}");
+            assert_eq!(govern[0]["matcher"], GOVERN_POST_MATCHER);
+            assert!(
+                groups.iter().all(|g| g["matcher"] != old_matcher.as_str()),
+                "old group gone: {groups:?}"
+            );
+        }
     }
 
     #[test]

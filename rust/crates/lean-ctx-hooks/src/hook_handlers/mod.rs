@@ -18,6 +18,7 @@ pub const OBSERVE_HOOK_BUDGET: Duration = Duration::from_secs(2);
 /// bounded here and FAILS OPEN instead of wedging the host's tool call (#1035).
 const HOOK_GATING_TIMEOUT: Duration = Duration::from_secs(15);
 // One admission decision on the original hook payload, before any derivation.
+mod activity_feed;
 mod admission;
 // "Mirror, don't grant": would the host have run the original command
 // without a prompt? Claude Code settings, Gemini settings, and the built-in
@@ -29,11 +30,15 @@ mod deny;
 mod edit_health;
 // Command-rewrite (#660/#966 LOC gate): file-read rewrites, compound wrapping,
 // and the rewrite_candidate dispatch every rewrite entry point funnels through.
+mod exclusions;
 mod file_rewrite;
 mod gemini_permissions;
 mod govern;
+// Kiro (exit-code) and Cline (`cancel`) enforcement dialects.
+mod kiro_cline;
 pub(crate) use govern::HOST_TIMEOUT_SECS as GOVERN_HOST_TIMEOUT_SECS;
 pub use govern::{handle_govern, handle_rewrite_enforce};
+pub use kiro_cline::{handle_cline_enforce, handle_kiro_enforce};
 
 /// `hook rewrite-enforce` for one payload, as the governor host tests see it.
 #[cfg(test)]
@@ -42,12 +47,19 @@ pub(crate) fn enforce_decision_for_test(input: &str) -> String {
 }
 mod observe;
 mod payload;
+// `cat <file> | head|tail` (optionally behind one `cd <dir>`) as a cached read (gh-2277).
+mod pipe_rewrite;
 // PowerShell-tool rewrites: PowerShell quoting, no `lean-ctx -c` wrap (#1848).
 mod powershell_rewrite;
+pub mod profile;
 mod protected;
 pub use protected::handle_protected_gate;
 // Redirect decision logic (#660/#966 LOC gate) for Read/Grep/Glob.
 mod read_dedup;
+mod rights;
+pub use rights::handle_rights;
+// Shared pre-edit hint/refuse (claims + decisions) for native Edit/Write.
+mod pre_edit_hook;
 mod redirect;
 mod safe_commands;
 // Search/dir-list rewriting and shell tokenization extracted to
@@ -60,9 +72,11 @@ pub(crate) mod send_mirror;
 pub mod solution_capture;
 mod value_recap;
 mod vibe;
+mod write_guard;
 pub use codex::{handle_codex_enforce, handle_codex_pretooluse, handle_codex_session_start};
 pub use solution_capture::handle_post_commit;
 pub use vibe::handle_vibe_pre_tool;
+pub use write_guard::handle_write_guard;
 // Test-only re-export: only `hook_handlers::tests` (cfg(test)) reaches these
 // through this path; codex.rs's own production use of them is internal.
 #[cfg(test)]
@@ -136,7 +150,7 @@ fn log_shadow_intercept(tool: &str, detail: &str) {
         return;
     };
     let log_path = data_dir.join("shadow.log");
-    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let ts = lean_ctx_time::LocalDateTime::now().format("%Y-%m-%d %H:%M:%S");
     let line = format!("[{ts}] intercepted {tool}: {detail}\n");
     let _ = std::fs::OpenOptions::new()
         .create(true)
@@ -372,8 +386,10 @@ fn build_dual_deny_output(msg: &str) -> String {
         "reason": msg,
         "permission": "deny",
         "user_message": msg,
-        // GitHub Copilot CLI dialect (top-level permissionDecision).
+        // GitHub Copilot CLI dialect: it reads the reason beside the decision
+        // and shows "No reason provided" without it (#2254).
         "permissionDecision": "deny",
+        "permissionDecisionReason": msg,
         // Claude Code / CodeBuddy dialect.
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -534,23 +550,21 @@ pub fn handle_copilot() {
     let Some(input) = read_stdin_with_timeout(HOOK_STDIN_TIMEOUT) else {
         return;
     };
-
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&input) else {
-        return;
-    };
-
-    let Some(tool_name) = payload::resolve_tool_name(&v) else {
-        return;
-    };
-
-    if !is_shell_tool(&tool_name) {
-        return;
+    if let Some(out) = copilot_output(&input, &binary) {
+        print!("{out}");
     }
+}
 
+/// The `hook copilot` stdout for one payload, or `None` for passthrough.
+fn copilot_output(input: &str, binary: &str) -> Option<String> {
+    let binary = binary.to_string();
+    let v = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    let tool_name = payload::resolve_tool_name(&v)?;
+    if !is_shell_tool(&tool_name) {
+        return None;
+    }
     let tool_args = payload::resolve_tool_args(&v);
-    let Some(cmd) = payload::resolve_command(&v, tool_args.as_ref()) else {
-        return;
-    };
+    let cmd = payload::resolve_command(&v, tool_args.as_ref())?;
 
     let rewrite = if powershell_rewrite::is_powershell_tool(&tool_name) {
         powershell_rewrite::rewrite_candidate_powershell(&cmd, &binary)
@@ -568,13 +582,10 @@ pub fn handle_copilot() {
         }
     };
     if let Some(rewrite) = rewrite.filter(|r| r.safety == RewriteSafety::ReadOnly) {
-        print!(
-            "{}",
-            build_dual_rewrite_output(tool_args.as_ref(), &rewrite)
-        );
-    } else if let Some(msg) = denial() {
+        Some(build_dual_rewrite_output(tool_args.as_ref(), &rewrite))
+    } else {
         // The command runs natively, unwrapped: enforce the allowlist here.
-        print!("{}", build_deny_output(&msg, &v));
+        denial().map(|msg| build_deny_output(&msg, &v))
     }
 }
 

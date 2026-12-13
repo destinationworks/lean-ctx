@@ -7,7 +7,7 @@ use super::super::{
 use lean_ctx::core::ocla::response_cache::{
     CachedResponse, ResponseCache, ResponseCacheKey, global_response_cache,
 };
-use rmcp::model::{ContentBlock, Meta};
+use rmcp::model::{ContentBlock, MetaObject};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
@@ -77,9 +77,9 @@ fn host_hook_refusal(mut result: CallToolResult) -> CallToolResult {
 /// like a role or policy denial: the call was refused, not answered.
 /// `None` when the call is not blocked.
 fn loop_throttle_refusal(
-    throttle: &lean_ctx::core::loop_detection::ThrottleResult,
+    throttle: &lean_ctx_ext::core::loop_detection::ThrottleResult,
 ) -> Option<CallToolResult> {
-    (throttle.level == lean_ctx::core::loop_detection::ThrottleLevel::Blocked).then(|| {
+    (throttle.level == lean_ctx_ext::core::loop_detection::ThrottleLevel::Blocked).then(|| {
         CallToolResult::error(vec![ContentBlock::text(
             throttle.message.clone().unwrap_or_default(),
         )])
@@ -114,7 +114,7 @@ struct CachedCallToolResult {
     #[serde(default)]
     is_error: Option<bool>,
     #[serde(default, rename = "_meta")]
-    meta: Option<Meta>,
+    meta: Option<MetaObject>,
 }
 
 pub(super) fn response_cache_key(
@@ -223,6 +223,13 @@ fn bound_cache_allowed(config: &lean_ctx::core::config::Config) -> bool {
         && lean_ctx::core::redaction::redaction_enabled_for_active_role()
 }
 
+/// Whether the output of the call in scope carries no outside origin (its
+/// ledger and marked parts are empty). Without a capture: unknown, so no.
+fn project_only_output() -> bool {
+    lean_ctx::core::context_admission::capture::current()
+        .is_some_and(|capture| capture.output_origins().is_empty())
+}
+
 /// The lineage record of a response-cache entry.
 fn cache_lineage_id(key: &ResponseCacheKey) -> String {
     format!("{}:{:016x}", key.model, key.hash)
@@ -284,10 +291,16 @@ impl LeanCtxServer {
         // One Workspace snapshot per call (#2120): every path check of this
         // call sees one revision, and the next call sees a detached root gone.
         let authority = lean_ctx::core::workspace_authority::current();
-        lean_ctx::core::workspace_authority::scope(
-            authority,
-            self.session
-                .scope(Box::pin(self.call_tool_guarded_bound(request))),
+        // One rights snapshot per call (process-v1 §9): the request's bound
+        // rights (shared daemon) or this process's LEAN_CTX_RIGHTS_FILE.
+        let rights = lean_ctx::core::session_rights::current();
+        lean_ctx::core::session_rights::scope(
+            rights,
+            lean_ctx::core::workspace_authority::scope(
+                authority,
+                self.session
+                    .scope(Box::pin(self.call_tool_guarded_bound(request))),
+            ),
         )
         .await
     }
@@ -340,7 +353,14 @@ impl LeanCtxServer {
                 // checks can return, as well as before lifecycle replay lookup.
                 self.resolve_roots_once().await;
                 self.session.pin();
-                let project = self.session.read().await.project_root.clone();
+                let (project, session_id) = {
+                    let session = self.session.read().await;
+                    // The session this call serves: its taint is what the
+                    // release point extends and `session_taint()` reads
+                    // (pz21 §1.7).
+                    lean_ctx::core::session::taint::bind(&session.id, &session.taint);
+                    (session.project_root.clone(), session.id.clone())
+                };
                 lean_ctx::core::policy::runtime::bind_request_project(project.as_deref());
                 // One Decision Receipt per call: every admission inside this
                 // call (handler and its read workers) lands in this capture.
@@ -350,6 +370,10 @@ impl LeanCtxServer {
                         lean_ctx::core::context_admission::capture::CallSnapshot::take(),
                     );
                 let tool_name = request.name.to_string();
+                let activity = crate::server::activity::PendingCall::new(
+                    &tool_name,
+                    request.arguments.as_ref(),
+                );
                 let result = lean_ctx::core::context_admission::capture::ADMISSIONS
                     .scope(
                         Some(admissions.clone()),
@@ -369,6 +393,27 @@ impl LeanCtxServer {
                         error
                     }
                 });
+                // Persisted already (write-through); the session state keeps
+                // the same taint for its own save and for later loads.
+                if let Some(taint) = lean_ctx::core::session::taint::snapshot_for(&session_id)
+                    .filter(lean_ctx::core::context_admission::origin::InputTaint::is_tainted)
+                {
+                    let mut session = self.session.write().await;
+                    if session.id == session_id {
+                        session.taint.merge(&taint);
+                    }
+                }
+                {
+                    let failed = result
+                        .as_ref()
+                        .map_or(true, |r| r.is_error.unwrap_or(false));
+                    let (session_id, project_root) = {
+                        let session = self.session.read().await;
+                        (session.id.clone(), session.project_root.clone())
+                    };
+                    let client_name = self.client_name.read().await.clone();
+                    activity.finish(&session_id, project_root.as_deref(), &client_name, failed);
+                }
                 // The receipt is stored before the result leaves (G08).
                 self.finish_gateway_receipt(admissions, result, &tool_name)
                     .await
@@ -380,9 +425,9 @@ impl LeanCtxServer {
         &self,
         request: CallToolRequestParams,
     ) -> Result<CallToolResult, ErrorData> {
-        // A withheld Hive tool (release switch off) answers one fixed line
+        // A withheld Cloud tool (release switch off) answers one fixed line
         // before any lifecycle, ledger or tool state is touched.
-        if let Some(line) = crate::server::dynamic_tools::withheld_hive_tool_refusal(
+        if let Some(line) = crate::server::dynamic_tools::withheld_cloud_tool_refusal(
             &request.name,
             request.arguments.as_ref(),
         ) {
@@ -462,7 +507,9 @@ impl LeanCtxServer {
                 .unwrap_or_else(|| "mcp-agent".to_owned()),
         };
         let payload_fingerprint = request.arguments.as_ref().map_or_else(String::new, |args| {
-            lean_ctx::core::loop_detection::LoopDetector::fingerprint(&Value::Object(args.clone()))
+            lean_ctx_ext::core::loop_detection::LoopDetector::fingerprint(&Value::Object(
+                args.clone(),
+            ))
         });
         let idempotency_key = raw_idempotency_key.map(|key| {
             format!("mcp:{session_id}:{agent_id}:{tool_name}:{payload_fingerprint}:{key}")
@@ -558,6 +605,40 @@ impl LeanCtxServer {
                 "role or policy denied",
             ));
         }
+        // Cloud `agents.allowed` (ent2-2): the whole session belongs to one
+        // agent, so a refused agent gets no tool at all (ctx_call included).
+        // Fail-closed: a damaged Cloud policy refuses too.
+        {
+            let client_name = self.client_name.read().await.clone();
+            let project_root = self.session.read().await.project_root.clone();
+            if let Some(reason) = lean_ctx::core::policy::cloud_agents::agent_refusal(
+                project_root.as_deref().map(std::path::Path::new),
+                &client_name,
+            ) {
+                tracing::warn!(tool = name, %reason, "agent refused by the team policy");
+                return Ok(PreparedCallResult::Terminal(
+                    CallToolResult::error(vec![ContentBlock::text(format!(
+                        "[POLICY BLOCKED] {reason}. Ask a team admin to allow this agent."
+                    ))]),
+                    "agent not allowed",
+                ));
+            }
+            // N1 `security.require_proxy`: model traffic must go through the
+            // LeanCTX proxy; an agent that cannot be confirmed is refused.
+            if let Some(reason) = lean_ctx::core::policy::cloud_agents::proxy_requirement_refusal(
+                project_root.as_deref().map(std::path::Path::new),
+                &client_name,
+            ) {
+                tracing::warn!(tool = name, %reason, "agent refused by the Cloud policy");
+                return Ok(PreparedCallResult::Terminal(
+                    CallToolResult::error(vec![ContentBlock::text(format!(
+                        "[POLICY BLOCKED] {reason}. Run `lean-ctx proxy enable` and restart \
+                         the agent so its model traffic goes through the LeanCTX proxy."
+                    ))]),
+                    "agent not routed through the proxy",
+                ));
+            }
+        }
 
         // ctx_call is a meta-dispatcher: the egress DLP and permission-
         // inheritance gates below must inspect the INNER tool + arguments, or
@@ -598,6 +679,12 @@ impl LeanCtxServer {
                     "inner workflow denied",
                 ));
             }
+            if let Some(denied) = self.guard_session_rights(guard_name) {
+                return Ok(PreparedCallResult::Terminal(
+                    denied,
+                    "inner session rights denied",
+                ));
+            }
         }
 
         // Plan mode enforcement: update session state and notify on transitions.
@@ -634,7 +721,7 @@ impl LeanCtxServer {
             }
         }
 
-        // Hive bus control (C5b): `hold`/`stop` pause Hive tools only,
+        // Cloud bus control (C5b): `hold`/`stop` pause Cloud tools only,
         // including via ctx_call; local tools are never gated. The agent id
         // is copied out first so no lock is held across the file check.
         let agent = match self.agent_id.read().await.clone() {
@@ -642,20 +729,20 @@ impl LeanCtxServer {
             None => self.presence_agent_id.read().await.clone(),
         };
         if let Some(message) =
-            lean_ctx_hive::bus::control::tool_refusal(agent.as_deref(), guard_name)
+            lean_ctx_cloud::bus::control::tool_refusal(agent.as_deref(), guard_name)
         {
             return Ok(PreparedCallResult::Terminal(
                 CallToolResult::error(vec![ContentBlock::text(message)]),
-                "hive control denied",
+                "cloud control denied",
             ));
         }
         // A maintainer vetoed this agent's lock or handoff (§3.7.4): its next
         // ctx_tasks / ctx_agent call says so, once.
-        if let Some(message) = lean_ctx_hive::bus::veto::take_refusal(agent.as_deref(), guard_name)
+        if let Some(message) = lean_ctx_cloud::bus::veto::take_refusal(agent.as_deref(), guard_name)
         {
             return Ok(PreparedCallResult::Terminal(
                 CallToolResult::error(vec![ContentBlock::text(message)]),
-                "hive veto",
+                "cloud veto",
             ));
         }
 
@@ -665,6 +752,13 @@ impl LeanCtxServer {
 
         if let Some(blocked) = self.guard_workflow(name).await {
             return Ok(PreparedCallResult::Terminal(blocked, "workflow denied"));
+        }
+
+        if let Some(blocked) = self.guard_session_rights(name) {
+            return Ok(PreparedCallResult::Terminal(
+                blocked,
+                "session rights denied",
+            ));
         }
 
         // #990: determine machine-readability *before* the once-per-session
@@ -696,7 +790,7 @@ impl LeanCtxServer {
         // throw away. Deferring keeps the briefing intact for the next call.
         let args_fp = args
             .map(|a| {
-                lean_ctx::core::loop_detection::LoopDetector::fingerprint(
+                lean_ctx_ext::core::loop_detection::LoopDetector::fingerprint(
                     &serde_json::Value::Object(a.clone()),
                 )
             })
@@ -704,7 +798,7 @@ impl LeanCtxServer {
         let throttle_result = {
             let semantic_fp = guard_args
                 .map(|args| {
-                    lean_ctx::core::loop_detection::LoopDetector::fingerprint(&Value::Object(
+                    lean_ctx_ext::core::loop_detection::LoopDetector::fingerprint(&Value::Object(
                         args.clone(),
                     ))
                 })
@@ -718,16 +812,16 @@ impl LeanCtxServer {
             if crate::server::dynamic_tools::INTERNAL_HOST_TOOLS.contains(&guard_name) {
                 // A host hook shapes output of a native call the agent already
                 // made; repeating `cargo test` is not a lean-ctx loop (#2089).
-                lean_ctx::core::loop_detection::ThrottleResult::default()
+                lean_ctx_ext::core::loop_detection::ThrottleResult::default()
             } else if let Ok(mut detector) = detector_timeout {
                 let is_search =
-                    lean_ctx::core::loop_detection::LoopDetector::is_search_tool(guard_name);
+                    lean_ctx_ext::core::loop_detection::LoopDetector::is_search_tool(guard_name);
                 let is_search_shell = guard_name == "ctx_shell" && {
                     let cmd = guard_args
                         .and_then(|a| a.get("command"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    lean_ctx::core::loop_detection::LoopDetector::is_search_shell_command(cmd)
+                    lean_ctx_ext::core::loop_detection::LoopDetector::is_search_shell_command(cmd)
                 };
 
                 if is_search || is_search_shell {
@@ -751,7 +845,7 @@ impl LeanCtxServer {
                 }
             } else {
                 tracing::warn!("pre-dispatch: loop_detector write-lock timeout (3s), skipping");
-                lean_ctx::core::loop_detection::ThrottleResult::default()
+                lean_ctx_ext::core::loop_detection::ThrottleResult::default()
             }
         };
 
@@ -762,12 +856,13 @@ impl LeanCtxServer {
             ));
         }
 
-        let throttle_warning =
-            if throttle_result.level == lean_ctx::core::loop_detection::ThrottleLevel::Reduced {
-                throttle_result.message.clone()
-            } else {
-                None
-            };
+        let throttle_warning = if throttle_result.level
+            == lean_ctx_ext::core::loop_detection::ThrottleLevel::Reduced
+        {
+            throttle_result.message.clone()
+        } else {
+            None
+        };
 
         // IDE permission inheritance: when enabled, mirror the host IDE's
         // bash/read/edit/grep permission rules onto the matching lean-ctx tool so
@@ -1090,7 +1185,7 @@ impl lean_ctx::core::execution_lifecycle::ExecutionDriver for McpDriver<'_> {
                     })
                     .flatten();
                 let approval = match (shell_command, execute_items) {
-                    (Some(command), _) => Some(self.server.shell_approval(command).await),
+                    (Some(command), _) => Some(self.server.ctx_shell_approval(command).await),
                     (None, Some(items)) => Some(self.server.execute_approval(&items).await),
                     (None, None) => None,
                 };
@@ -1264,7 +1359,10 @@ impl lean_ctx::core::execution_lifecycle::ExecutionDriver for McpDriver<'_> {
             // not cached at all.
             let bindable = !lean_ctx::core::context_admission::stored::source_authority_required()
                 || replay_lineage::bind_cache_entry(&cache_lineage_id(&key));
-            if bindable {
+            // A cache hit is served without a dispatch, so nothing would
+            // note its outside origins: such a result is never cached
+            // (pz21 §1.5), in every mode.
+            if bindable && project_only_output() {
                 cache_call_result(global_response_cache(), key, output);
             }
         }
@@ -1280,7 +1378,7 @@ impl lean_ctx::core::execution_lifecycle::ExecutionDriver for McpDriver<'_> {
             processed
                 .result
                 .meta
-                .get_or_insert_with(Meta::new)
+                .get_or_insert_with(MetaObject::new)
                 .0
                 .insert("canonical_receipt".into(), receipt);
         }

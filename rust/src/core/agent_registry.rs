@@ -279,9 +279,9 @@ fn with_registry<T>(
         .open(&lock_path)
         .map_err(|e| format!("registry lock: {e}"))?;
     let deadline = Instant::now() + LOCK_TIMEOUT;
-    loop {
+    let _lock = loop {
         match lock.try_lock_exclusive() {
-            Ok(()) => break,
+            Ok(()) => break super::file_lock::FlockGuard::from_locked(lock),
             Err(error) if super::file_lock::is_contended(&error) && Instant::now() < deadline => {
                 std::thread::sleep(LOCK_RETRY_INTERVAL);
             }
@@ -293,17 +293,13 @@ fn with_registry<T>(
             }
             Err(error) => return Err(format!("registry lock: {error}")),
         }
-    }
+    };
 
     let mut registry = load_registry(&path)?;
     let result = f(&mut registry);
-    let persisted = if result.is_ok() {
-        persist_registry(&path, &registry)
-    } else {
-        Ok(())
-    };
-    let _ = FileExt::unlock(&lock);
-    persisted?;
+    if result.is_ok() {
+        persist_registry(&path, &registry)?;
+    }
     result
 }
 
@@ -461,7 +457,7 @@ pub(crate) fn attest(role: &str) -> Attestation {
     Attestation {
         binary_sha256,
         config_sha256,
-        attested_at: chrono::Utc::now().to_rfc3339(),
+        attested_at: lean_ctx_time::UtcDateTime::now().to_rfc3339(),
         drift: None,
     }
 }
@@ -664,7 +660,7 @@ pub fn register(agent_id: &str, role: &str, owner: &str) -> Result<AgentRecord, 
         role: role.to_string(),
         owner: owner.trim().to_string(),
         status: AgentStatus::Active,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: lean_ctx_time::UtcDateTime::now().to_rfc3339(),
         public_key,
         attestation: Some(attest(role)),
         last_heartbeat: None,
@@ -854,7 +850,7 @@ pub fn acknowledge_drift(
             agent_id: agent_id.to_string(),
             evidence: mark.evidence,
             detected_at: mark.detected_at,
-            acknowledged_at: chrono::Utc::now().to_rfc3339(),
+            acknowledged_at: lean_ctx_time::UtcDateTime::now().to_rfc3339(),
         })
     })
 }
@@ -867,7 +863,7 @@ pub fn decommission(agent_id: &str) -> Result<(), String> {
             .get_mut(agent_id)
             .ok_or_else(|| format!("agent '{agent_id}' is not registered"))?;
         record.status = AgentStatus::Decommissioned;
-        record.decommissioned_at = Some(chrono::Utc::now().to_rfc3339());
+        record.decommissioned_at = Some(lean_ctx_time::UtcDateTime::now().to_rfc3339());
         Ok(record.role.clone())
     })?;
     audit(

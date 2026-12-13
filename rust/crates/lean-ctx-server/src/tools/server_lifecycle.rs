@@ -359,9 +359,9 @@ impl LeanCtxServer {
             presence_init: Arc::new(tokio::sync::Mutex::new(())),
             presence_role: Arc::new(RwLock::new(None)),
             client_name: Arc::new(RwLock::new(String::new())),
-            autonomy: Arc::new(lean_ctx::core::autonomy::AutonomyState::new()),
+            autonomy: Arc::new(lean_ctx_ext::core::autonomy::AutonomyState::new()),
             loop_detector: Arc::new(RwLock::new(
-                lean_ctx::core::loop_detection::LoopDetector::with_config(
+                lean_ctx_ext::core::loop_detection::LoopDetector::with_config(
                     &lean_ctx::core::config::Config::load().loop_detection,
                 ),
             )),
@@ -399,10 +399,10 @@ impl LeanCtxServer {
             peer: Arc::new(tokio::sync::RwLock::new(None)),
             shell_approvals: Arc::default(),
             has_client_roots: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            handshake: Arc::new(tokio::sync::OnceCell::new()),
             roots_resolved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             roots_list_attempts: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             bm25_cache,
-            progress_sender: Arc::new(std::sync::Mutex::new(None)),
             _eviction_target: eviction_target,
             last_tools_config_hash: Arc::new(std::sync::atomic::AtomicU64::new(
                 crate::server::tools_config_watch::current_hash(),
@@ -410,6 +410,7 @@ impl LeanCtxServer {
             interaction_mode: Arc::new(std::sync::atomic::AtomicU8::new(
                 InteractionMode::Agent as u8,
             )),
+            autobind: Arc::default(),
         }
     }
 
@@ -449,8 +450,8 @@ impl LeanCtxServer {
     }
 
     /// Release what an idle server holds without waiting for the next call:
-    /// the read cache (as `check_idle_expiry` would), the resident indexes and
-    /// the allocator's free pages. Everything reloads on demand. Restarts the
+    /// the read cache (as `check_idle_expiry` would), the resident indexes, the
+    /// tokenizers and the allocator's free pages. Everything reloads on demand. Restarts the
     /// TTL so the next call does not clear (and count) the cache a second time.
     pub async fn release_idle_memory(&self) {
         use lean_ctx::core::memory_guard;
@@ -464,6 +465,8 @@ impl LeanCtxServer {
             lean_ctx::core::eviction_orchestrator::on_memory_pressure(
                 memory_guard::PressureLevel::Hard,
             );
+            // ~60 MB of BPE tables, reloaded by the next call (#2291)
+            lean_ctx::core::tokens::release_tokenizers();
             memory_guard::jemalloc_purge();
             memory_guard::release_system_heap();
         })
@@ -517,6 +520,18 @@ impl LeanCtxServer {
                 tracing::warn!("lean-ctx: failed to finish MCP agent presence: {error}");
             }
         }
+        // Unit claims of this connection end with it: the registered agent,
+        // the presence id and the process fallback the edit tools claim under.
+        {
+            let mut holders = vec![crate::tools::claims_gate::process_agent()];
+            holders.extend(self.agent_id.read().await.clone());
+            holders.extend(self.presence_agent_id.read().await.clone());
+            holders.sort();
+            holders.dedup();
+            for holder in holders {
+                lean_ctx_ext::core::unit_claims::release_agent(&holder);
+            }
+        }
         let stage = shutdown_stage("summary and presence", stage);
 
         let enrichment_ends = Instant::now() + SHUTDOWN_ENRICHMENT;
@@ -524,7 +539,7 @@ impl LeanCtxServer {
             let session = self.session.read().await;
             let has_insights = !session.findings.is_empty() || !session.decisions.is_empty();
             let root = session.project_root.clone();
-            let hive_target = root.clone().map(|root| (root, session.id.clone()));
+            let cloud_target = root.clone().map(|root| (root, session.id.clone()));
             drop(session);
 
             if last_state_durable
@@ -549,19 +564,19 @@ impl LeanCtxServer {
                 })
                 .await;
             }
-            // Queue this session's learnings for Hive (local only, no network).
-            if last_state_durable && let Some((root, session_id)) = hive_target {
-                lean_ctx_hive::knowledge::draft::on_session_event(
+            // Queue this session's learnings for Cloud (local only, no network).
+            if last_state_durable && let Some((root, session_id)) = cloud_target {
+                lean_ctx_cloud::knowledge::draft::on_session_event(
                     &root,
                     &session_id,
-                    lean_ctx_hive::knowledge::draft::Trigger::Shutdown,
+                    lean_ctx_cloud::knowledge::draft::Trigger::Shutdown,
                 );
             }
         }
-        // Give back this process's Hive task claims (each bounded; one
-        // Hive cannot be reached for ends at its expiry there).
-        within_shutdown("hive task claims", enrichment_ends, || {
-            lean_ctx_hive::tasks::release_own_claims("the agent session ended")
+        // Give back this process's Cloud task claims (each bounded; one
+        // Cloud cannot be reached for ends at its expiry there).
+        within_shutdown("cloud task claims", enrichment_ends, || {
+            lean_ctx_cloud::tasks::release_own_claims("the agent session ended")
         })
         .await;
         shutdown_stage("knowledge consolidation", stage);

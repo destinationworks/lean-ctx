@@ -277,6 +277,13 @@ pub trait McpTool: Send + Sync {
     /// Tool name as registered in the MCP protocol (e.g. "ctx_tree").
     fn name(&self) -> &'static str;
 
+    /// The name of the handler this tool runs, for the session rights'
+    /// `denied_tools` (process-v1 §9): an alias names the tool it delegates
+    /// to, so denying that tool denies every name it is reachable under.
+    fn rights_name(&self) -> &'static str {
+        self.name()
+    }
+
     /// MCP tool definition including JSON schema. This replaces the
     /// corresponding entry in `granular_tool_defs()`.
     fn tool_def(&self) -> Tool;
@@ -334,6 +341,17 @@ tokio::task_local! {
     /// calls would otherwise overwrite one another's token — and cancelling the
     /// wrong command is worse than not cancelling at all.
     pub static REQUEST_CT: tokio_util::sync::CancellationToken;
+
+    /// The progress sender of the request currently being served: `Some` only
+    /// when that request carried a `progressToken`.
+    ///
+    /// Per request for the same reason as [`REQUEST_CT`]. A server-wide slot
+    /// kept the last token after its call had returned, so a later call
+    /// without a token, or a concurrent one, sent its progress under a token
+    /// the host had already retired. The MCP spec allows progress only for an
+    /// active request, and a strict host treats such a stray notification as a
+    /// protocol error and drops the connection.
+    pub static REQUEST_PROGRESS: Option<crate::server::progress::ProgressSender>;
 }
 
 /// Context passed to tool handlers. Contains pre-resolved values that
@@ -350,6 +368,11 @@ pub struct ToolContext {
     /// snapshotted from the session so sync handlers can honor them without an
     /// async lock. Empty = single-root jail behaviour (#403).
     pub extra_roots: Vec<String>,
+    /// Project roots this connection worked in before its current one
+    /// (`SessionSlot::own_roots`). What it stored there stays its own: an
+    /// archive id handed out before a root switch still resolves, by a
+    /// request for that root (#2302). Empty outside a server session.
+    pub prior_roots: Vec<String>,
     pub minimal: bool,
     /// Pre-resolved paths keyed by argument name (e.g. "path" -> "/abs/dir").
     pub resolved_paths: std::collections::HashMap<String, String>,
@@ -384,7 +407,7 @@ pub struct ToolContext {
     /// Global call counter for context tools.
     pub call_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// Autonomy state for search repeat detection.
-    pub autonomy: Option<std::sync::Arc<lean_ctx::core::autonomy::AutonomyState>>,
+    pub autonomy: Option<std::sync::Arc<lean_ctx_ext::core::autonomy::AutonomyState>>,
     /// Errors from path resolution (PathJail rejection, secret path, etc.).
     /// Keyed by argument name (e.g. "path" -> "path escapes project root: ...").
     pub path_errors: std::collections::HashMap<String, String>,
@@ -410,6 +433,7 @@ impl Default for ToolContext {
         Self {
             project_root: String::new(),
             extra_roots: Vec::new(),
+            prior_roots: Vec::new(),
             minimal: false,
             resolved_paths: std::collections::HashMap::new(),
             crp_mode: crate::tools::CrpMode::Off,

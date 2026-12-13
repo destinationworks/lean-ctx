@@ -1,0 +1,15 @@
+{
+  "body": {
+    "deadline": 1792803600000,
+    "text": "Can the export wait until the ledger close is done?"
+  },
+  "client_msg_id": "01M5NKA2Z8B000000000000002",
+  "presence_signature": "Srixvqaz2pTWn12E1XsUKiwUMDJpg5-lEZiVE9_nYR5cYyOy1Wdn-BPV5Cj9UF904pNFEaWtFqJEh58vUT4vCA",
+  "schema": "leanctx.cloud.bus/v2",
+  "sender": {
+    "kind": "person"
+  },
+  "t": "place.publish",
+  "to": "#acme/payments",
+  "type": "question"
+}

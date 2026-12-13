@@ -3,12 +3,19 @@ use lean_ctx_server::tools::ctx_knowledge;
 
 pub(crate) fn cmd_knowledge(args: &[String]) {
     let project_root = super::common::detect_project_root(args);
-    let action = args
-        .iter()
-        .find(|a| !a.starts_with("--"))
-        .map(String::as_str);
+    let action = action_of(args);
 
     match action {
+        Some(verb @ ("remember" | "edit" | "relate" | "remove"))
+            if super::local_read::wants_json(args) =>
+        {
+            super::local_read::knowledge_write::run(verb, args);
+        }
+        Some(verb @ ("edit" | "relate")) => {
+            eprintln!("lean-ctx knowledge {verb} needs --json (Local Read v1)");
+            std::process::exit(2);
+        }
+        Some("list") => super::local_read::knowledge::run(args),
         Some("remember") => cmd_remember(args, &project_root),
         Some("recall") => cmd_recall(args, &project_root),
         Some("search") => cmd_search(args, &project_root),
@@ -18,11 +25,17 @@ pub(crate) fn cmd_knowledge(args: &[String]) {
         Some("import") => cmd_import(args, &project_root),
         Some("consolidate") => cmd_consolidate(args, &project_root),
         Some("restore") => cmd_restore(args, &project_root),
+        Some("gc") => cmd_gc(args),
+        Some("related") => super::knowledge_graph_cmd::cmd_related(args),
+        Some("graph") => super::knowledge_graph_cmd::cmd_graph(args),
         Some("status") => print_report(&project_root, "status"),
         Some("health") => print_report(&project_root, "health"),
         Some("lifecycle") => print_report(&project_root, "lifecycle_report"),
+        Some(action @ ("stale" | "verify" | "dedupe" | "outdated" | "conflicts")) => {
+            super::knowledge_freshness_cmd::run(action, args);
+        }
         Some(action @ ("contradict" | "retract")) => {
-            match super::hive_curate_cmd::run(action, args, &project_root) {
+            match super::cloud_curate_cmd::run(action, args, &project_root) {
                 Ok(lines) => {
                     super::common::print_released(&released_curation(&project_root, &lines));
                 }
@@ -42,6 +55,14 @@ pub(crate) fn cmd_knowledge(args: &[String]) {
     }
 }
 
+/// The subcommand: the first argument that is neither a flag nor a flag's
+/// value, by the shared Local Read rule (so `knowledge --project-root P
+/// graph` and `knowledge --contract local-read/1 related X` name their
+/// command, not the flag's value).
+fn action_of(args: &[String]) -> Option<&str> {
+    super::local_read::positionals(args).first().copied()
+}
+
 /// One `ctx_knowledge` call on behalf of the CLI.
 ///
 /// The daemon answers when it runs: its pipeline releases and records its own
@@ -55,15 +76,60 @@ fn knowledge_call(
     arguments: &serde_json::Value,
     local: impl FnOnce() -> String,
 ) -> String {
+    knowledge_call_routed(project_root, arguments, local).0
+}
+
+/// [`knowledge_call`], and whether the daemon answered: its `ctx_knowledge`
+/// tool already records the capture fields and adds the `cloud:` line, so
+/// the CLI must not repeat them (W3 finding 4, launch 09.12.2026).
+fn knowledge_call_routed(
+    project_root: &str,
+    arguments: &serde_json::Value,
+    local: impl FnOnce() -> String,
+) -> (String, bool) {
     #[cfg(unix)]
     if let Some(out) = lean_ctx::daemon_client::try_daemon_tool_call_blocking_text(
         "ctx_knowledge",
         Some(arguments.clone()),
     ) {
-        return out;
+        return (out, true);
     }
-    super::common::CliToolRun::new("ctx_knowledge", project_root, arguments.as_object())
-        .deliver_text(local)
+    let out = super::common::CliToolRun::new("ctx_knowledge", project_root, arguments.as_object())
+        .deliver_text(local);
+    (out, false)
+}
+
+/// The references a `remember` names (`--ref`, repeated).
+fn remember_refs(args: &[String]) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == "--ref")
+        .map(|w| w[1].clone())
+        .collect()
+}
+
+/// The `ctx_knowledge` arguments of a `remember`: the references go with
+/// the fact, so the answer judges it with them (no "local only:
+/// no_reference" for a fact that names one).
+fn remember_arguments(
+    project_root: &str,
+    category: Option<&str>,
+    key: Option<&str>,
+    value: Option<&str>,
+    confidence: Option<f32>,
+    refs: &[String],
+) -> serde_json::Value {
+    let mut arguments = serde_json::json!({
+        "action": "remember",
+        "project_root": project_root,
+        "category": category,
+        "key": key,
+        "value": value,
+        "confidence": confidence,
+    });
+    if !refs.is_empty() {
+        arguments["refs"] = serde_json::json!(refs);
+    }
+    arguments
 }
 
 /// [`knowledge_call`] for an action with a typed outcome (`recall`,
@@ -133,7 +199,7 @@ fn report_run(project_root: &str) -> super::common::CliToolRun<'_> {
     super::common::CliToolRun::new("ctx_knowledge", project_root, None).human_facing()
 }
 
-/// The report of `contradict` / `retract` (what was queued, Hive's refusal
+/// The report of `contradict` / `retract` (what was queued, Cloud's refusal
 /// reasons): released like every other output of this command, never a
 /// delivery.
 fn released_curation(project_root: &str, lines: &[String]) -> String {
@@ -192,15 +258,16 @@ fn cmd_remember(args: &[String], project_root: &str) {
         return;
     }
 
-    let arguments = serde_json::json!({
-        "action": "remember",
-        "project_root": project_root,
-        "category": category,
-        "key": key,
-        "value": value,
-        "confidence": confidence,
-    });
-    let out = knowledge_call(project_root, &arguments, || {
+    let refs = remember_refs(args);
+    let arguments = remember_arguments(
+        project_root,
+        category.as_deref(),
+        key.as_deref(),
+        value.as_deref(),
+        confidence,
+        &refs,
+    );
+    let (out, by_daemon) = knowledge_call_routed(project_root, &arguments, || {
         ctx_knowledge::handle(
             project_root,
             "remember",
@@ -217,12 +284,15 @@ fn cmd_remember(args: &[String], project_root: &str) {
         )
     });
     super::common::print_released(&out);
-    // Hive capture gate: the references the fact rests on (`--ref`, repeated).
-    let refs: Vec<String> = args
-        .windows(2)
-        .filter(|w| w[0] == "--ref")
-        .map(|w| w[1].clone())
-        .collect();
+    // The daemon's tool recorded the references and said where the fact
+    // goes; only a local run adds both here, once.
+    if by_daemon {
+        return;
+    }
+    // Cloud capture gate: the references the fact rests on (`--ref`, repeated).
+    // Only references actually recorded count: a rejected `--ref` leaves
+    // the fact without a source, and the note says so.
+    let mut has_ref = false;
     if let (false, Some(category), Some(value)) = (refs.is_empty(), &category, &value) {
         let fields = lean_ctx::core::knowledge::FactCapture {
             refs,
@@ -235,60 +305,25 @@ fn cmd_remember(args: &[String], project_root: &str) {
             value,
             fields,
         ) {
-            Ok(()) => println!("capture: recorded"),
+            Ok(()) => {
+                has_ref = true;
+                println!("capture: recorded");
+            }
             Err(reason) => eprintln!("capture: not recorded ({reason})"),
         }
     }
     if let Some(value) = &value {
-        sharing_note(project_root, value, args.iter().any(|a| a == "--ref"));
+        sharing_note(project_root, value, has_ref);
     }
 }
 
-/// On a machine connected to Hive: say in plain words whether the fact
-/// just remembered goes to the team, and if not, why and how to fix it.
-/// The capture gate makes the final decision at sync (it also checks that
-/// each reference exists); this note covers what a person can fix now.
+/// On a machine connected to Cloud: say in plain words whether the fact
+/// just remembered goes to the team, and if not, why and how to fix it
+/// (`lean_ctx_cloud::capture::sharing`, the same line `ctx_knowledge
+/// remember` gives).
 fn sharing_note(project_root: &str, value: &str, has_ref: bool) {
-    use lean_ctx_hive::capture::{ReasonCode, rules};
-    let Some(store) = lean_ctx_hive::HiveStore::open().ok() else {
-        return;
-    };
-    let Some(instance) = store.instance().ok().flatten() else {
-        return;
-    };
-    let org = &instance.org_name;
-    // A fact LeanCTX anchored to code carries that reference itself.
-    let anchored =
-        lean_ctx::core::knowledge::ProjectKnowledge::load(project_root).is_some_and(|k| {
-            k.facts
-                .iter()
-                .any(|f| f.is_current() && f.value == value && !f.anchors.is_empty())
-        });
-    let problem = rules::check_statement(value.trim())
-        .err()
-        .or((!has_ref && !anchored).then_some(ReasonCode::NoReference));
-    if let Some(reason) = problem {
-        println!(
-            "Saved on this machine only. Not shared with {org}: {}.",
-            reason.plain()
-        );
-        return;
-    }
-    if !lean_ctx_hive::sync::place::capture_allowed(&lean_ctx::core::config::Config::load().hive) {
-        println!(
-            "Saved on this machine only: sharing knowledge with {org} is switched off on this machine (`hive.auto_capture`)."
-        );
-        return;
-    }
-    let map = lean_ctx_hive::vault::VaultMap::load(store.data_dir());
-    match map.for_root(project_root) {
-        Some(vault) => println!(
-            "Goes to {}/{} with the next sync (once its source checks out).",
-            vault.ns, vault.name
-        ),
-        None => println!(
-            "Ready to share, but this project is not shared with {org} yet: run `lean-ctx hive connect` here."
-        ),
+    if let Some(line) = lean_ctx_cloud::capture::sharing::note(project_root, value, has_ref) {
+        println!("{line}");
     }
 }
 
@@ -350,6 +385,9 @@ fn cmd_recall(args: &[String], project_root: &str) {
     let category = value_arg(args, "--category").or_else(|| value_arg(args, "-c"));
     let mode = value_arg(args, "--mode").or_else(|| value_arg(args, "-m"));
     let as_of = value_arg(args, "--as-of");
+    // #2248: the window of a category listing (bounded in the handler).
+    let limit = value_arg(args, "--limit").and_then(|v| v.parse::<usize>().ok());
+    let offset = value_arg(args, "--offset").and_then(|v| v.parse::<usize>().ok());
     let query = positional_after(args, "recall");
 
     // Machine-readable path (editor extensions): a bare `recall --json` lists the
@@ -362,9 +400,10 @@ fn cmd_recall(args: &[String], project_root: &str) {
 
     if category.is_none() && query.is_none() {
         eprintln!(
-            "Usage: lean-ctx knowledge recall [query] [--category <cat>] [--mode auto|semantic|hybrid] [--as-of <YYYY-MM-DD|RFC3339>]"
+            "Usage: lean-ctx knowledge recall [query] [--category <cat> [--limit <n>] [--offset <n>]] [--mode auto|semantic|hybrid] [--as-of <YYYY-MM-DD|RFC3339>]"
         );
         eprintln!("Example: lean-ctx knowledge recall \"auth\" --category security");
+        eprintln!("Example: lean-ctx knowledge recall --category workflow --limit 20 --offset 20");
         eprintln!("Example: lean-ctx knowledge recall \"auth\" --as-of 2026-05-01   (time travel)");
         std::process::exit(1);
     }
@@ -376,9 +415,11 @@ fn cmd_recall(args: &[String], project_root: &str) {
         "query": query,
         "mode": mode,
         "as_of": as_of,
+        "limit": limit,
+        "offset": offset,
     });
     let out = knowledge_outcome_call(project_root, &arguments, || {
-        ctx_knowledge::handle_outcome(
+        ctx_knowledge::handle_outcome_windowed(
             project_root,
             "recall",
             category.as_deref(),
@@ -391,6 +432,7 @@ fn cmd_recall(args: &[String], project_root: &str) {
             None,
             mode.as_deref(),
             as_of.as_deref(),
+            ctx_knowledge::RecallWindow::new(limit, offset),
         )
     });
     print_outcome(out);
@@ -498,8 +540,8 @@ fn cmd_export(args: &[String], project_root: &str) {
     } else if format == "jsonl" && !content.is_empty() {
         // `jsonl` is one released document — one receipt — per line: each
         // line is written right after it was prepared, so every hand-over is
-        // observed (G08). Together the lines are the bytes the joined text
-        // and its final newline were.
+        // observed (G08). A line the release withholds is left out and
+        // counted on stderr; the export goes on.
         let run = super::common::CliToolRun::new("ctx_knowledge", project_root, None);
         if let Err(reason) = release_jsonl(&run, &content, |line| {
             super::common::print_released(&line);
@@ -515,22 +557,51 @@ fn cmd_export(args: &[String], project_root: &str) {
 }
 
 /// Release a `jsonl` export line by line, each line as its own document, and
-/// hand every released line to `emit` before the next one is prepared. The
-/// first withheld line ends the export with its content-free reason.
+/// hand every released line to `emit` before the next one is prepared. A
+/// line the release withholds is left out and counted, as a withheld fact of
+/// a `json` or `simple` export is (#1298), and so is a line that still
+/// carries a text the release masks or withholds in another line. The count
+/// goes to stderr as the content-free notice. `Err`: the texts to look for
+/// could not be asked under the run's policy view (nothing was emitted), or
+/// a line that passed the release could not be delivered — its receipt was
+/// not stored (G08). That ends the export, as it did before #1298: a receipt
+/// store that is down must not turn into an export that is silently empty.
 fn release_jsonl(
     run: &super::common::CliToolRun<'_>,
     content: &str,
     mut emit: impl FnMut(String),
-) -> Result<(), String> {
+) -> Result<usize, String> {
+    // First every line is released without a receipt, and what the release
+    // masks or withholds in it is collected; only then is it decided which
+    // lines are delivered, so no receipt binds a line that is left out.
+    let mut hidden = Vec::new();
+    let mut previews = Vec::new();
     for line in content.lines() {
+        hidden.extend(run.masked_values_of(line)?);
+        previews.push(run.released_preview(line.to_string()).ok());
+    }
+    let mut withheld = 0usize;
+    for (line, preview) in content.lines().zip(previews) {
+        let releasable = preview.is_some_and(|released| {
+            !super::common::still_carries_a_masked_value(&released, &hidden)
+        });
+        if !releasable {
+            withheld += 1;
+            continue;
+        }
+        // Only the release's own decision withholds a line; a delivery that
+        // fails after the preview passed is not a withheld record.
         emit(run.deliver_json(|| line.to_string())?);
     }
-    Ok(())
+    if withheld > 0 {
+        eprintln!("{}", super::common::withheld_records_notice(withheld));
+    }
+    Ok(withheld)
 }
 
 /// The export document for stdout, released without breaking it: `json` and
 /// `simple` are one document, `jsonl` is one document per line. A masked
-/// value stands in its place; a withheld document ends the export.
+/// value stands in its place; a withheld fact (or line) is left out and counted.
 fn released_export(project_root: &str, format: &str, content: String) -> Result<String, String> {
     let run = super::common::CliToolRun::new("ctx_knowledge", project_root, None);
     if format == "jsonl" {
@@ -538,7 +609,11 @@ fn released_export(project_root: &str, format: &str, content: String) -> Result<
         release_jsonl(&run, &content, |line| lines.push(line))?;
         Ok(lines.join("\n"))
     } else {
-        run.deliver_json(|| content)
+        // Every fact is released on its own (#1298): a fact the release
+        // would withhold is left out, and the notice on stderr counts it.
+        let path: &'static [&'static str] = if format == "json" { &["facts"] } else { &[] };
+        run.per_record(super::common::Records { path, report: None })
+            .deliver_json(|| content)
     }
 }
 
@@ -599,21 +674,21 @@ fn export_target_ok(root: &std::path::Path, path: &std::path::Path) -> Result<()
 /// project's conventions, procedures, decisions, architecture, gotchas, dead
 /// ends and experiences as the generated section of `AGENTS.md`. Without
 /// `--write` the section is printed; with it, the file is updated in place
-/// (only the generated section is replaced). `--include-hive` adds the
-/// team's reviewed knowledge from Hive in its own marked section; it is a
+/// (only the generated section is replaced). `--include-cloud` adds the
+/// team's reviewed knowledge from Cloud in its own marked section; it is a
 /// person's choice, refused from an agent's shell (E1).
 fn cmd_export_agents_md(args: &[String], project_root: &str) {
     use lean_ctx::core::knowledge::agents_md;
     let write = args.iter().any(|a| a == "--write");
     // Never by default (owner decision 22.10.).
-    let include_hive = args.iter().any(|a| a == "--include-hive");
+    let include_cloud = args.iter().any(|a| a == "--include-cloud");
     let file = value_arg(args, "--file").unwrap_or_else(|| "AGENTS.md".into());
     let path = std::path::Path::new(project_root).join(&file);
     let Some(knowledge) = lean_ctx::core::knowledge::ProjectKnowledge::load(project_root) else {
         eprintln!("No project knowledge yet: nothing to export.");
         std::process::exit(1);
     };
-    let section = agents_md::render_with_hive(&knowledge, include_hive);
+    let section = agents_md::render_with_cloud(&knowledge, include_cloud);
     if !write {
         let out = report_run(project_root).deliver_text(|| section);
         super::common::print_released_exact(&out);
@@ -920,7 +995,88 @@ fn facts_to_json(
     serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string())
 }
 
-fn cli_session_id() -> String {
+/// `lean-ctx knowledge gc [--apply]`: knowledge store directories that
+/// hold no data.
+///
+/// Test runs and short-lived temp projects each left a store directory
+/// behind (36,148 of 37,503 on one machine, almost all empty). Without
+/// `--apply` this only reports, and writes the exact list `--apply` would
+/// remove to `knowledge-gc-plan.txt` in the data directory. With it, only
+/// directories that hold no data are removed: an empty store whose project
+/// is gone, or a directory without a store file. A store that holds anything
+/// is kept, whether or not its project still exists; linked directories are
+/// reported and never followed. Removal is not reversible.
+fn cmd_gc(args: &[String]) {
+    use lean_ctx::core::knowledge::maintenance::{apply_gc_in, plan_gc_in};
+    let apply = args.iter().any(|a| a == "--apply");
+    let data_dir = match lean_ctx::core::data_dir::lean_ctx_data_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("lean-ctx knowledge gc: {error}");
+            std::process::exit(1);
+        }
+    };
+    let knowledge_dir = data_dir.join("knowledge");
+    let plan = plan_gc_in(&data_dir);
+    println!(
+        "{} store directories; {} hold no data ({:.1} MB).",
+        plan.scanned,
+        plan.removable.len(),
+        plan.removable_bytes as f64 / 1_048_576.0
+    );
+    if !plan.kept_orphans.is_empty() {
+        let facts: usize = plan.kept_orphans.iter().map(|(_, facts)| facts).sum();
+        println!(
+            "{} stores of projects that are gone still hold data ({facts} facts) and are kept:",
+            plan.kept_orphans.len()
+        );
+        for (root, facts) in &plan.kept_orphans {
+            println!("  {root} ({facts} facts)");
+        }
+    }
+    if !plan.symlinks.is_empty() {
+        println!(
+            "{} linked entries are not followed and kept:",
+            plan.symlinks.len()
+        );
+        for link in &plan.symlinks {
+            println!("  {}", link.display());
+        }
+    }
+    if apply {
+        let removed = apply_gc_in(&data_dir, &plan);
+        println!("Removed {removed} store directories that held no data.");
+        return;
+    }
+    if plan.removable.is_empty() {
+        return;
+    }
+    let list = data_dir.join("knowledge-gc-plan.txt");
+    let mut lines = plan
+        .removable
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    lines.push('\n');
+    match lean_ctx::core::atomic_fs::try_atomic_write(&list, lines.as_bytes(), None) {
+        Ok(()) => println!(
+            "Dry run: nothing removed. The {} directories --apply would remove are listed in {}.",
+            plan.removable.len(),
+            list.display()
+        ),
+        Err(error) => println!(
+            "Dry run: nothing removed. The list could not be written to {}: {error}",
+            list.display()
+        ),
+    }
+    println!(
+        "Before --apply: back up {} (removal is not reversible), and run it only with a merged and installed build.",
+        knowledge_dir.display()
+    );
+}
+
+pub(super) fn cli_session_id() -> String {
     format!("cli-{}", uuid_short())
 }
 
@@ -981,11 +1137,14 @@ lean-ctx knowledge — Project knowledge base
 
 Usage:
   lean-ctx knowledge remember <value> --category <cat> --key <key> [--confidence <0-1>]
-  lean-ctx knowledge recall [query] [--category <cat>] [--mode auto|semantic|hybrid] [--as-of <date>]
+  lean-ctx knowledge recall [query] [--category <cat> [--limit <n>] [--offset <n>]] [--mode auto|semantic|hybrid] [--as-of <date>]
   lean-ctx knowledge search <query>
+  lean-ctx knowledge list --json [--category <cat>]… [--query <q>] [--limit N] [--include-noise]
+    local facts, gotchas and the linked vault's knowledge as JSON (local-read/1);
+    automatic read-noise is left out unless --include-noise
   lean-ctx knowledge export [--format json|jsonl|simple|okf] [--output <path|dir>]
   lean-ctx knowledge import <path|dir> [--merge replace|append|skip-existing] [--dry-run]
-  lean-ctx knowledge export-agents-md [--write] [--file <path>] [--include-hive]
+  lean-ctx knowledge export-agents-md [--write] [--file <path>] [--include-cloud]
     conventions, procedures, decisions, gotchas, dead ends and experiences as the
     generated section of AGENTS.md (printed; --write updates the file in place)
   lean-ctx knowledge remove --category <cat> --key <key>
@@ -997,6 +1156,25 @@ Usage:
   lean-ctx knowledge status
   lean-ctx knowledge health
   lean-ctx knowledge lifecycle
+  lean-ctx knowledge gc [--apply]
+    store directories that hold no data (left by test runs and temp
+    projects); a dry run that lists them unless --apply, which removes only
+    those. Back up ~/.local/share/lean-ctx/knowledge first (not reversible),
+    and use --apply only with a merged and installed build.
+  lean-ctx knowledge stale --json [--limit N]
+    facts that are not current truth: anchored code changed, moved or gone, contradicted
+  lean-ctx knowledge verify <category>/<key> --json
+    checked and still true: re-anchor to the code as it is, clear the mark
+  lean-ctx knowledge dedupe --json [--threshold 0.5-1.0] [--apply --project-root <dir>]
+    exact and near duplicates; a dry run unless --apply names the project
+  lean-ctx knowledge outdated --json [--days N] [--limit N]
+    superseded facts and facts nobody confirmed for N days (default 90)
+  lean-ctx knowledge conflicts --json
+    contradictions to show a person
+  lean-ctx knowledge related <id> [--json] [--depth N] [--direction in|out|both] [--limit N] [--include-noise]
+    the relations of one fact (category/key) or code node (code:path, code:path#symbol)
+  lean-ctx knowledge graph [--json] [--limit N] [--include-noise]
+    the project's facts, anchors and typed relations (contract local-read/1)
 {}
 
 Examples:
@@ -1012,7 +1190,7 @@ Examples:
   lean-ctx knowledge consolidate --dry-run
   lean-ctx knowledge restore --store facts --query auth
   lean-ctx knowledge status",
-        super::hive_curate_cmd::USAGE
+        super::cloud_curate_cmd::USAGE
     );
 }
 
@@ -1024,6 +1202,54 @@ mod tests {
     };
     use lean_ctx::core::knowledge::ProjectKnowledge;
     use lean_ctx::core::memory_policy::MemoryPolicy;
+
+    /// Launch 09.12.2026 (W3 finding 4): `remember --ref` hands its
+    /// references to the remember call, so its `cloud:` line judges the
+    /// fact with them, and a daemon answer is not followed by a second
+    /// capture and a second, contradicting note.
+    #[test]
+    fn remember_ref_reaches_the_call_and_is_said_once() {
+        let args: Vec<String> = [
+            "remember",
+            "Uses JWT for auth",
+            "--category",
+            "auth",
+            "--key",
+            "token",
+            "--ref",
+            "file:src/auth.rs",
+            "--ref",
+            "commit:abc1234",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let refs = remember_refs(&args);
+        assert_eq!(refs, ["file:src/auth.rs", "commit:abc1234"]);
+        let arguments = remember_arguments(
+            "/p",
+            Some("auth"),
+            Some("token"),
+            Some("Uses JWT for auth"),
+            None,
+            &refs,
+        );
+        assert_eq!(arguments["action"], "remember");
+        assert_eq!(
+            arguments["refs"],
+            serde_json::json!(["file:src/auth.rs", "commit:abc1234"])
+        );
+        // No `--ref`: no `refs` member at all.
+        let plain = remember_arguments("/p", Some("a"), Some("k"), Some("v"), None, &[]);
+        assert!(plain.get("refs").is_none());
+        // The daemon's answer ends the command before the local capture.
+        let source = include_str!("knowledge_cmd.rs").replace("\r\n", "\n");
+        let remember = &source[source.find("fn cmd_remember(").unwrap()..];
+        let remember = &remember[..remember.find("\nfn sharing_note").unwrap()];
+        let stop = remember.find("if by_daemon {").unwrap();
+        assert!(stop < remember.find("capture_remembered(").unwrap());
+        assert!(stop < remember.find("sharing_note(").unwrap());
+    }
 
     /// A store with two facts, and what keeps it valid while a test reads it.
     ///
@@ -1126,7 +1352,7 @@ mod tests {
         assert_eq!(lineage(&root, &printed), None);
     }
 
-    /// `contradict` / `retract` printed their report (with Hive's refusal
+    /// `contradict` / `retract` printed their report (with Cloud's refusal
     /// reasons) directly; it now passes the release point like the rest.
     #[test]
     fn a_curation_report_is_released() {
@@ -1136,10 +1362,13 @@ mod tests {
         let (_project, root) = project();
         let lines = [
             "Queued for @acme/main.".to_string(),
-            "Sent 1 event(s) to Hive.".to_string(),
+            "Sent 1 event(s) to the Cloud.".to_string(),
         ];
         let printed = released_curation(&root, &lines);
-        assert_eq!(printed, "Queued for @acme/main.\nSent 1 event(s) to Hive.");
+        assert_eq!(
+            printed,
+            "Queued for @acme/main.\nSent 1 event(s) to the Cloud."
+        );
         assert_eq!(lineage(&root, &printed), None);
         let leaked = released_curation(&root, &[format!("1 event(s) refused: {AWS_KEY}")]);
         assert!(!leaked.contains(AWS_KEY), "{leaked}");
@@ -1190,6 +1419,230 @@ mod tests {
                 "{line}"
             );
         }
+
+        // A long fact key is a slug, not a secret: it was masked (all such
+        // keys to one marker) and then withheld the whole export (Cloud
+        // Desktop: "Unknown"). It is now kept as it is.
+        let slug = "governor-design-pull-forward-2026-10-29";
+        let slugged = serde_json::json!([{
+            "category": "decision",
+            "key": slug,
+            "content": "Design first, code after the owner's OK.",
+        }])
+        .to_string();
+        assert_eq!(
+            released_export(&root, "simple", slugged.clone()).as_deref(),
+            Ok(slugged.as_str())
+        );
+
+        // A value that is a secret only by the name in front of it is masked
+        // where it stands ...
+        let secret = ["Zx8Qp2Lm9R", "t4Vb7Nc1Kd", "6Hf3Jg5Ws0", "Ya2Ue7Io4P"].concat();
+        let named = serde_json::json!({"token": secret, "note": "kept"}).to_string();
+        let released = released_export(&root, "simple", named).expect("masked, not withheld");
+        assert!(!released.contains(&secret), "{released}");
+        let document: serde_json::Value = serde_json::from_str(&released).expect("valid JSON");
+        assert_eq!(document["note"], "kept");
+        // ... and the same text anywhere else — under another name, or
+        // inside another value such as a fact id — withholds the document.
+        for leaking in [
+            serde_json::json!({"token": secret, "copy": secret}),
+            // Only part of a value is masked: that part is looked for.
+            serde_json::json!({"key": format!("{secret} tail"), "copy": secret}),
+            serde_json::json!({"note": format!("token: {secret}"), "copy": secret}),
+        ] {
+            let outcome = released_export(&root, "simple", leaking.to_string());
+            match outcome {
+                Err(reason) => assert!(!reason.contains(&secret), "{reason}"),
+                Ok(leaked) => panic!("a masked value left in place: {leaked}"),
+            }
+        }
+        // In an export of facts the leak is per fact (#1298): that fact is
+        // withheld, the export is not.
+        for leaking in [
+            serde_json::json!([{"id": format!("decision/{secret}"), "key": secret}]),
+            serde_json::json!([{"key": format!("{secret} v2"), "id": format!("decision/{secret}")}]),
+        ] {
+            let released = released_export(&root, "simple", leaking.to_string())
+                .expect("the fact is withheld, not the export");
+            assert!(!released.contains(&secret), "{released}");
+            assert_eq!(released, "[]", "the leaking fact is dropped");
+        }
+        // What a withheld fact had masked stays hidden in the facts that are
+        // released: another fact naming it where no rule fires is withheld too.
+        let tripping = serde_json::json!({"key": secret, "id": format!("session/{secret}")});
+        let naming = serde_json::json!({"key": "b", "value": format!("ref {secret}")});
+        let clean = serde_json::json!({"key": "c", "value": "kept"});
+        let facts = serde_json::json!([tripping, naming, clean]).to_string();
+        let released = released_export(&root, "simple", facts).expect("not withheld as a whole");
+        assert!(!released.contains(&secret), "{released}");
+        assert_eq!(released, serde_json::json!([clean]).to_string());
+
+        // `jsonl`: a withheld line is left out and counted, the export goes
+        // on, and the same holds across lines.
+        let lines = [&tripping, &naming, &clean]
+            .map(ToString::to_string)
+            .join("\n");
+        let released = released_export(&root, "jsonl", lines).expect("not withheld as a whole");
+        assert!(!released.contains(&secret), "{released}");
+        assert_eq!(released, clean.to_string());
+    }
+
+    /// #1298 review: a `jsonl` line that passed the release but whose
+    /// receipt could not be stored turned into a "withheld" line, so an
+    /// export with the receipt store down came out empty with exit 0. It
+    /// ends the export with the `receipt.not_persisted` reason again (exit 1
+    /// through `exit_withheld`), like the `json` and `simple` exports.
+    #[test]
+    fn an_export_whose_receipt_is_not_stored_is_refused_not_emptied() {
+        let _data = lean_ctx::core::data_dir::isolated_data_dir();
+        let _community = lean_ctx::core::policy::runtime::TestPolicyOverride::set(None);
+        governed();
+        let (_project, root) = project();
+        let line = serde_json::json!({
+            "category": "auth",
+            "key": "token-type",
+            "content": "Uses JWT RS256",
+        })
+        .to_string();
+        let lines = format!("{line}\n{line}");
+        assert_eq!(
+            released_export(&root, "jsonl", lines.clone()).as_deref(),
+            Ok(lines.as_str()),
+            "with a working store every line is delivered"
+        );
+
+        // The store cannot persist: a regular file where its directory would be.
+        let data = lean_ctx::core::data_dir::lean_ctx_data_dir().expect("data directory");
+        std::fs::create_dir_all(&data).expect("data directory");
+        let gateway = data.join("gateway");
+        if gateway.is_dir() {
+            std::fs::remove_dir_all(&gateway).expect("the store of the first export");
+        }
+        std::fs::write(&gateway, b"not a directory").expect("blocked store");
+        let not_persisted =
+            lean_ctx::core::context_admission::receipt_store::not_persisted_notice();
+        assert_eq!(
+            released_export(&root, "jsonl", lines),
+            Err(not_persisted.clone()),
+            "a missing receipt is not a withheld line"
+        );
+        assert_eq!(
+            released_export(&root, "simple", format!("[{line}]")),
+            Err(not_persisted)
+        );
+    }
+
+    /// A secret one level below a credential's name (`{"token":["S"]}`,
+    /// `{"auth":{"value":"S"}}`) passed every text rule: they read a secret
+    /// only as a string right after its name. The whole value of such a
+    /// member is now masked, at any depth and in any shape, also inside a
+    /// JSON document kept as a string value; readable rows keep their text.
+    #[test]
+    fn a_nested_secret_is_masked_in_the_export() {
+        let _data = lean_ctx::core::data_dir::isolated_data_dir();
+        let _community = lean_ctx::core::policy::runtime::TestPolicyOverride::set(None);
+        let (_project, root) = project();
+        // Built at run time: no fixture looks like a real token to a scanner.
+        let secret = ["Pq4", "Wd8", "Ls2", "Kx7", "Mn3", "Rt9"].concat();
+        let control = serde_json::json!({
+            "category": "auth",
+            "key": "token-type",
+            "content": "Bearer tokens rotate daily; max_tokens is 4096.",
+            "tokens": 42,
+            "public_key": "kept-public-value",
+        });
+        let shapes = [
+            serde_json::json!({"token": [secret]}),
+            serde_json::json!({"auth": {"value": secret}}),
+            serde_json::json!({"a": {"b": {"c": {"d": {"e": {"password": {"x": [secret]}}}}}}}),
+            serde_json::json!({"rows": [
+                {"name": "first", "client_secret": secret},
+                {"name": "second", "api_key": {"id": 7, "value": secret}},
+            ]}),
+            serde_json::json!({
+                "content": serde_json::json!({"nested": {"credentials": [secret]}}).to_string()
+            }),
+            serde_json::json!({"pin_code": 1, "access_token": 123_456, "secret": true}),
+        ];
+        for shape in shapes {
+            let document = serde_json::json!([control, shape]);
+            for text in [
+                document.to_string(),
+                serde_json::to_string_pretty(&document).expect("pretty"),
+            ] {
+                let released =
+                    released_export(&root, "simple", text.clone()).expect("masked, not withheld");
+                assert!(!released.contains(&secret), "{released}");
+                assert_ne!(released, text, "something was masked");
+                assert_eq!(released.contains('\n'), text.contains('\n'), "layout kept");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&released).expect("valid JSON");
+                assert_eq!(parsed[0], control, "control row readable: {released}");
+                assert!(released.contains("[REDACTED"), "{released}");
+            }
+            let line = serde_json::json!(shape).to_string();
+            let released = released_export(&root, "jsonl", format!("{control}\n{line}"))
+                .expect("masked, not withheld");
+            assert!(!released.contains(&secret), "{released}");
+            assert_eq!(released.lines().next(), Some(control.to_string().as_str()));
+        }
+        // Numbers and booleans under a credential name are masked too.
+        let released = released_export(
+            &root,
+            "simple",
+            serde_json::json!({"access_token": 123_456, "secret": true, "tokens": 9}).to_string(),
+        )
+        .expect("masked");
+        let parsed: serde_json::Value = serde_json::from_str(&released).expect("valid JSON");
+        assert!(parsed["access_token"].is_string(), "{released}");
+        assert!(parsed["secret"].is_string(), "{released}");
+        assert_eq!(parsed["tokens"], 9);
+        // A nested secret copied elsewhere withholds the document.
+        let copied = serde_json::json!({"token": [secret], "note": secret}).to_string();
+        match released_export(&root, "simple", copied) {
+            Err(reason) => assert!(!reason.contains(&secret), "{reason}"),
+            Ok(leaked) => panic!("a masked value left in place: {leaked}"),
+        }
+        // Only readable rows: the bytes are kept.
+        let clean = serde_json::json!([control]).to_string();
+        assert_eq!(
+            released_export(&root, "simple", clean.clone()).as_deref(),
+            Ok(clean.as_str())
+        );
+    }
+
+    /// !427 review B2/B3: a `jsonl` line released the value another line
+    /// masked structurally (the cross-line check saw only text-rule spans),
+    /// and JSON after other text in a string value was not inspected.
+    #[test]
+    fn a_structurally_masked_secret_reaches_no_other_line_or_string() {
+        let _data = lean_ctx::core::data_dir::isolated_data_dir();
+        let _community = lean_ctx::core::policy::runtime::TestPolicyOverride::set(None);
+        let (_project, root) = project();
+        // Built at run time: no fixture looks like a real token to a scanner.
+        let secret = ["Pq4", "Wd8", "Ls2", "Kx7", "Mn3", "Rt9"].concat();
+        let control = serde_json::json!({"key": "c", "value": "readable"}).to_string();
+        let first = serde_json::json!({"key": "a", "value": {"token": [secret]}}).to_string();
+        let second = serde_json::json!({"key": "b", "value": secret}).to_string();
+        match released_export(&root, "jsonl", format!("{control}\n{first}\n{second}")) {
+            Ok(released) => {
+                assert!(!released.contains(&secret), "{released}");
+                assert_eq!(released.lines().next(), Some(control.as_str()));
+            }
+            Err(reason) => assert!(!reason.contains(&secret), "{reason}"),
+        }
+        let embedded = format!("creds: {}", serde_json::json!({"token": [secret]}));
+        let row = serde_json::json!({"key": "c", "value": embedded});
+        for (format, text) in [
+            ("simple", serde_json::json!([row]).to_string()),
+            ("jsonl", row.to_string()),
+        ] {
+            let released = released_export(&root, format, text).expect("masked, not withheld");
+            assert!(!released.contains(&secret), "{format}: {released}");
+            assert!(released.contains("[REDACTED"), "{format}: {released}");
+            assert!(released.contains("creds: "), "{format}: {released}");
+        }
     }
 
     /// `recall --json` on a project without knowledge is the empty array,
@@ -1233,5 +1686,51 @@ mod export_target_tests {
         assert!(super::export_target_ok(root, &root.join("docs/AGENTS.md")).is_ok());
         std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
         assert!(super::export_target_ok(root, &root.join("linked/AGENTS.md")).is_err());
+    }
+
+    /// #1298: a fact keyed by its session id (masked under `"key"`, but
+    /// still carried by `source_session`) withheld the whole export. Now the
+    /// `json` and `simple` exports leave out only that fact and release the
+    /// clean ones; the session id is delivered nowhere.
+    #[test]
+    fn an_export_withholds_only_the_fact_that_trips_the_release() {
+        use super::released_export;
+        use crate::cli::common::carrier_tests_support::{governed, project};
+        const SESSION_KEY: &str = "wake-mcp-9fK2xQ7vT4bL8nR3cW6yH1mJ5pD0sGz";
+        let _data = lean_ctx::core::data_dir::isolated_data_dir();
+        let _community = lean_ctx::core::policy::runtime::TestPolicyOverride::set(None);
+        let policy = lean_ctx::core::memory_policy::MemoryPolicy::default();
+        let k_root = tempfile::tempdir().unwrap();
+        let mut k =
+            lean_ctx::core::knowledge::ProjectKnowledge::new(k_root.path().to_str().unwrap());
+        k.remember("architecture", "auth", "JWT RS256", "s1", 0.9, &policy);
+        k.remember("api", "rate-limit", "100/min", "s1", 0.8, &policy);
+        governed();
+        let (_project, root) = project();
+        let mut tripping = k.facts[0].clone();
+        tripping.category = "session".into();
+        tripping.key = SESSION_KEY.into();
+        tripping.source_session = SESSION_KEY.into();
+        tripping.value = "Queen wake record".into();
+        k.facts.push(tripping);
+
+        let json = serde_json::to_string_pretty(&k).expect("json");
+        let document = released_export(&root, "json", json).expect("released, not withheld");
+        assert!(!document.contains(SESSION_KEY), "{document}");
+        let value: serde_json::Value = serde_json::from_str(&document).expect("valid JSON");
+        let mut keys: Vec<&str> = value["facts"]
+            .as_array()
+            .expect("facts")
+            .iter()
+            .filter_map(|fact| fact["key"].as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["auth", "rate-limit"]);
+
+        let simple = serde_json::to_string_pretty(&k.export_simple()).expect("simple");
+        let document = released_export(&root, "simple", simple).expect("released, not withheld");
+        assert!(!document.contains(SESSION_KEY), "{document}");
+        let value: serde_json::Value = serde_json::from_str(&document).expect("valid JSON");
+        assert_eq!(value.as_array().map(Vec::len), Some(2), "{document}");
     }
 }

@@ -105,7 +105,7 @@ impl McpTool for CtxFeedbackTool {
                     ));
                 }
 
-                let ev = lean_ctx::core::llm_feedback::LlmFeedbackEvent {
+                let ev = lean_ctx_ext::core::llm_feedback::LlmFeedbackEvent {
                     agent_id,
                     intent: get_str(args, "intent"),
                     model: get_str(args, "model"),
@@ -115,7 +115,7 @@ impl McpTool for CtxFeedbackTool {
                     note: get_str(args, "note"),
                     ctx_read_last_mode,
                     ctx_read_modes,
-                    timestamp: chrono::Local::now().to_rfc3339(),
+                    timestamp: lean_ctx_time::LocalDateTime::now().to_rfc3339(),
                 };
                 crate::tools::ctx_feedback::record(&ev)
                     .unwrap_or_else(|e| format!("Error recording feedback: {e}"))

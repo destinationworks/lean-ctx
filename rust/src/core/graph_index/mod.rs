@@ -19,12 +19,15 @@ pub(crate) use edges::*;
 #[allow(unreachable_pub)]
 #[allow(dead_code)]
 pub(crate) mod file_id;
+pub mod rust_modules;
 #[cfg(test)]
 mod tests;
 
 /// 7: file summaries are admitted (E3); indexes from 6 may hold raw source
 /// lines and are rebuilt rather than reused.
-const INDEX_VERSION: u32 = 7;
+/// 8: Rust import/module edges are resolved structurally (gh-2269); indexes
+/// from 7 carry the old string-guessed Rust edges and are rebuilt.
+const INDEX_VERSION: u32 = 8;
 
 // Path-key utilities moved to `core::index_paths` (#682); re-exported so existing
 // `graph_index::…` call sites keep compiling during the migration.
@@ -334,7 +337,9 @@ impl ProjectIndex {
         Self {
             version: INDEX_VERSION,
             project_root: normalize_project_root(project_root),
-            last_scan: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            last_scan: lean_ctx_time::LocalDateTime::now()
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
             files: HashMap::new(),
             edges: Vec::new(),
             symbols: HashMap::new(),
@@ -611,13 +616,13 @@ fn index_looks_stale(index: &ProjectIndex, root_abs: &str) -> bool {
 
     // TTL check: rebuild if index is older than configured max_age_hours
     if let Ok(scan_time) =
-        chrono::NaiveDateTime::parse_from_str(&index.last_scan, "%Y-%m-%d %H:%M:%S")
+        lean_ctx_time::parse_civil_datetime(&index.last_scan, "%Y-%m-%d %H:%M:%S")
     {
         let cfg = crate::core::config::Config::load();
         let effective_hours = cfg.archive_max_age_hours_effective();
-        let max_age = chrono::Duration::hours(effective_hours as i64);
-        let now = chrono::Local::now().naive_local();
-        if now.signed_duration_since(scan_time) > max_age {
+        let max_age = lean_ctx_time::Duration::hours(effective_hours as i64);
+        let now = lean_ctx_time::LocalDateTime::now().naive_local();
+        if lean_ctx_time::Duration::from_jiff(now.duration_since(scan_time)) > max_age {
             tracing::info!(
                 "[graph_index: index is older than {}h — marking stale]",
                 effective_hours
@@ -1162,13 +1167,17 @@ fn process_scan_file(
         return None;
     }
 
-    let sigs = signatures::extract_signatures(&content, ext);
+    let sigs = crate::core::derivation_cache::signatures(&content, ext);
     let line_count = content.lines().count();
     let token_count = crate::core::tokens::count_tokens(&content);
     // The summary is source text that enters a derived store (E3): it is
     // admitted like every other stored excerpt, and a restricted file has none.
     let summary = admission
-        .admit(&extract_summary(&content), std::path::Path::new(file_path))
+        .admit(
+            &extract_summary(&content),
+            std::path::Path::new(file_path),
+            None,
+        )
         .unwrap_or_default();
 
     let exports: Vec<String> = sigs
@@ -1230,10 +1239,14 @@ fn process_scan_targets(
     admission: &StoreAdmission,
 ) -> Vec<ScanFileResult> {
     if parallel {
+        // The workers admit on the call's behalf (pz21 §1.5 4a).
+        let carried = crate::core::context_admission::capture::carry();
         targets
             .par_iter()
             .filter_map(|(file_path, rel, ext)| {
-                process_scan_file(file_path, rel, ext, previous_symbols, existing, admission)
+                carried.enter(|| {
+                    process_scan_file(file_path, rel, ext, previous_symbols, existing, admission)
+                })
             })
             .collect()
     } else {

@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use lean_ctx_protocol::knowledge::{ClassificationLevel, KnowledgeObjectV1};
+use lean_ctx_time::{OffsetDateTime, UtcDateTime};
 
 use super::ranking::sort_fact_for_output;
 use super::types::{KnowledgeFact, ProjectKnowledge};
@@ -9,13 +9,13 @@ use super::types::{KnowledgeFact, ProjectKnowledge};
 pub struct KnowledgeQuery {
     pub source: Option<String>,
     pub classification: Option<ClassificationLevel>,
-    pub valid_at: Option<DateTime<Utc>>,
+    pub valid_at: Option<UtcDateTime>,
     pub tags: Vec<String>,
 }
 
 impl KnowledgeQuery {
     /// Match objects that are valid and not superseded at `timestamp`.
-    pub fn valid_at(timestamp: DateTime<Utc>) -> Self {
+    pub fn valid_at(timestamp: UtcDateTime) -> Self {
         Self {
             valid_at: Some(timestamp),
             ..Self::default()
@@ -47,17 +47,17 @@ impl KnowledgeQuery {
             if validity.superseded_by.is_some() {
                 return false;
             }
-            let Ok(valid_from) = DateTime::parse_from_rfc3339(&validity.valid_from) else {
+            let Ok(valid_from) = OffsetDateTime::parse_from_rfc3339(&validity.valid_from) else {
                 return false;
             };
-            if timestamp < valid_from.with_timezone(&Utc) {
+            if timestamp < valid_from.to_utc() {
                 return false;
             }
             if let Some(valid_until) = &validity.valid_until {
-                let Ok(valid_until) = DateTime::parse_from_rfc3339(valid_until) else {
+                let Ok(valid_until) = OffsetDateTime::parse_from_rfc3339(valid_until) else {
                     return false;
                 };
-                if timestamp > valid_until.with_timezone(&Utc) {
+                if timestamp > valid_until.to_utc() {
                     return false;
                 }
             }
@@ -144,6 +144,21 @@ const TASK_FILLER_WORDS: &[&str] = &[
     "write",
 ];
 
+/// The terms of an explicit knowledge query, lowercased and split exactly
+/// like the knowledge index splits facts (on whitespace, `-`, `_`, `/`,
+/// `.`), deduplicated in order. A whitespace-only split missed every
+/// hyphenated word: "Local-Read" was looked up as "local-read", a token the
+/// index never holds.
+fn query_terms(query: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for token in super::ranking::tokenize_lower(query) {
+        if !terms.contains(&token) {
+            terms.push(token);
+        }
+    }
+    terms
+}
+
 /// The task's content words, lowercased and split like the knowledge index
 /// splits facts, with surrounding punctuation trimmed ("validation." →
 /// "validation") and filler words dropped. Order-preserving and deduplicated.
@@ -193,8 +208,7 @@ impl ProjectKnowledge {
     }
 
     pub fn recall(&self, query: &str) -> Vec<&KnowledgeFact> {
-        let q = query.to_lowercase();
-        let terms: Vec<&str> = q.split_whitespace().collect();
+        let terms = query_terms(query);
         if terms.is_empty() {
             return Vec::new();
         }
@@ -250,9 +264,8 @@ impl ProjectKnowledge {
             .collect()
     }
 
-    pub fn recall_at_time(&self, query: &str, at: DateTime<Utc>) -> Vec<&KnowledgeFact> {
-        let q = query.to_lowercase();
-        let terms: Vec<&str> = q.split_whitespace().collect();
+    pub fn recall_at_time(&self, query: &str, at: UtcDateTime) -> Vec<&KnowledgeFact> {
+        let terms = query_terms(query);
         if terms.is_empty() {
             return Vec::new();
         }
@@ -305,7 +318,7 @@ impl ProjectKnowledge {
 
     pub fn recall_for_output(&mut self, query: &str, limit: usize) -> (Vec<KnowledgeFact>, usize) {
         let q = query.to_lowercase();
-        let terms: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+        let terms = query_terms(query);
         if terms.is_empty() {
             return (Vec::new(), 0);
         }
@@ -360,7 +373,7 @@ impl ProjectKnowledge {
         let total = scored.len();
         scored.truncate(limit);
 
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let mut out: Vec<KnowledgeFact> = Vec::new();
         for s in scored {
             if let Some(f) = self.facts.get_mut(s.idx) {
@@ -376,6 +389,18 @@ impl ProjectKnowledge {
     pub fn recall_by_category_for_output(
         &mut self,
         category: &str,
+        limit: usize,
+    ) -> (Vec<KnowledgeFact>, usize) {
+        self.recall_by_category_window(category, 0, limit)
+    }
+
+    /// The current facts of `category` in output order, `offset` skipped and
+    /// at most `limit` returned, with the category's total (#2248). Every
+    /// returned fact counts as recalled (refreshed against decay).
+    pub fn recall_by_category_window(
+        &mut self,
+        category: &str,
+        offset: usize,
         limit: usize,
     ) -> (Vec<KnowledgeFact>, usize) {
         let mut idxs: Vec<usize> = self
@@ -398,9 +423,9 @@ impl ProjectKnowledge {
         });
 
         let total = idxs.len();
-        idxs.truncate(limit);
+        let idxs: Vec<usize> = idxs.into_iter().skip(offset).take(limit).collect();
 
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let mut out = Vec::new();
         for idx in idxs {
             if let Some(f) = self.facts.get_mut(idx) {

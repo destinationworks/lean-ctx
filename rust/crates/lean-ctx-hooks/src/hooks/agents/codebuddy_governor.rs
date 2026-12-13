@@ -79,9 +79,9 @@ fn has_standard_setup(home: &Path) -> bool {
 
 fn apply_hooks(root: &mut serde_json::Value) {
     let binary = super::super::resolve_hook_command_binary();
-    let govern = format!("{binary} hook govern");
-    let enforce = format!("{binary} hook rewrite-enforce");
-    let observe = format!("{binary} hook observe");
+    let govern = crate::hooks::hook_shell_command(&binary, "govern");
+    let enforce = crate::hooks::hook_shell_command(&binary, "rewrite-enforce");
+    let observe = crate::hooks::hook_shell_command(&binary, "observe");
     let timeout = crate::hook_handlers::GOVERN_HOST_TIMEOUT_SECS;
     let enforce_matcher = if cfg!(windows) {
         "Bash|bash|PowerShell|powershell|Read|Grep|Glob"
@@ -96,13 +96,20 @@ fn apply_hooks(root: &mut serde_json::Value) {
     // No host timeout on the enforcement hook: it fails open inside 15 s,
     // and a short host timeout would let a violation through unwrapped.
     ensure_group_hook(event(hooks, "PreToolUse"), enforce_matcher, &enforce, None);
+    super::governor_hosts::ensure_write_guard(
+        hooks,
+        "PreToolUse",
+        super::governor_hosts::CLAUDE_WRITE_MATCHER,
+        None,
+    );
     ensure_group_hook(
         event(hooks, "PostToolUse"),
         super::claude_governor::GOVERN_POST_MATCHER,
         &govern,
         Some(timeout),
     );
-    // CodeBuddy's lifecycle events (no PostCompact): purge only, no stdout.
+    // CodeBuddy's lifecycle events (no PostCompact): purge, plus the compaction marker on
+    // PreCompact / SessionStart compact|clear; no stdout.
     for name in ["PreCompact", "SessionStart"] {
         ensure_group_hook(event(hooks, name), ".*", &govern, Some(timeout));
     }
@@ -235,6 +242,7 @@ mod tests {
                 ("PostToolUse".into(), "hook govern".into(), t),
                 ("PreCompact".into(), "hook govern".into(), t),
                 ("PreToolUse".into(), "hook rewrite-enforce".into(), None),
+                ("PreToolUse".into(), "hook write-guard".into(), None),
                 ("SessionEnd".into(), "hook observe".into(), t),
                 ("SessionStart".into(), "hook govern".into(), t),
             ]
@@ -249,7 +257,11 @@ mod tests {
         assert!(is_installed(home));
 
         assert!(revert(home));
-        assert!(actions(home).is_empty());
+        // The write guard belongs to both setups and stays.
+        assert_eq!(
+            actions(home),
+            [("PreToolUse".into(), "hook write-guard".into(), None)]
+        );
         assert!(!codebuddy_md(home).exists());
     }
 

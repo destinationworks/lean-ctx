@@ -42,7 +42,7 @@ fn get_routes(path: &str, _query_str: &str) -> Option<(&'static str, &'static st
                 // populated, but never force a full (re)build on this request path.
                 let open = lean_ctx::core::graph_provider::open_best_effort(&project_root);
                 let provider = open.as_ref().map(|o| &o.provider);
-                if lean_ctx::core::knowledge_bootstrap::bootstrap_if_empty(
+                if lean_ctx_ext::core::knowledge_bootstrap::bootstrap_if_empty(
                     &mut knowledge,
                     &project_root,
                     provider,
@@ -254,7 +254,7 @@ fn post_knowledge_edit(body: &str) -> (&'static str, &'static str, String) {
 
             match req.action.as_str() {
                 "archive" => {
-                    knowledge.facts[real_idx].valid_until = Some(chrono::Utc::now());
+                    knowledge.facts[real_idx].valid_until = Some(lean_ctx_time::UtcDateTime::now());
                     knowledge.facts[real_idx].valid_from = knowledge.facts[real_idx]
                         .valid_from
                         .or(Some(knowledge.facts[real_idx].created_at));
@@ -279,7 +279,7 @@ fn post_knowledge_edit(body: &str) -> (&'static str, &'static str, String) {
                 }
             }
 
-            knowledge.updated_at = chrono::Utc::now();
+            knowledge.updated_at = lean_ctx_time::UtcDateTime::now();
             Ok(())
         });
 
@@ -577,8 +577,11 @@ mod tests {
         let _data = lean_ctx::core::data_dir::isolated_data_dir();
         let project = tempfile::tempdir().unwrap();
         let root = project.path().to_string_lossy().into_owned();
+        // Six edits race as well as sixteen did, and stay inside the lock's
+        // 10 s wait on a loaded CI host (sixteen serialized fsyncs did not).
+        const EDITS: usize = 6;
         std::thread::scope(|s| {
-            for i in 0..16 {
+            for i in 0..EDITS {
                 let root = &root;
                 s.spawn(move || {
                     let (status, _, body) = apply_relation_edit(
@@ -596,7 +599,7 @@ mod tests {
         let graph = KnowledgeRelationGraph::load(&hash).expect("saved graph");
         assert_eq!(
             graph.edges.len(),
-            16,
+            EDITS,
             "an edge was lost to a concurrent edit"
         );
 

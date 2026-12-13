@@ -148,7 +148,57 @@ fn protected_evidence_is_never_removed_for_room() {
     let done = maintain_in(dir, SystemTime::now(), full).unwrap();
     assert_eq!(done.removed, 0);
     assert!((0..4).all(|n| exists(dir, n)));
-    assert!(done.full && proven_full(dir), "{done:?}");
+    assert!(
+        done.full && proven_full_under(dir, full.ceiling_bytes),
+        "{done:?}"
+    );
+}
+
+/// A pass under a smaller ceiling (another configuration or override)
+/// stamped the store full. Under the ceiling that applies here the same
+/// evidence fits: the stamp proves nothing, a write is admitted, and the
+/// operator's view (`doctor`) does not report the store full — at 27 % of
+/// its ceiling it once said CRIT.
+#[test]
+fn stale_full_stamp_from_a_smaller_ceiling_proves_nothing_under_the_effective_one() {
+    let _data = crate::core::data_dir::isolated_data_dir();
+    let store = tempfile::tempdir().unwrap();
+    let dir = store.path();
+    for n in 0..4 {
+        receipt(dir, n, "json.zst", 32 * 1024, 0);
+    }
+    let small = Policy {
+        ceiling_bytes: Some(64 * 1024),
+        ..policy(Some(1))
+    };
+    let done = maintain_in(dir, SystemTime::now(), small).unwrap();
+    assert!(done.full, "{done:?}");
+    assert!(proven_full_under(dir, small.ceiling_bytes));
+
+    // The ceiling of this process: 1 MB, far above the 128 KiB stored.
+    let _ceiling = crate::test_env::EnvVarGuard::set("LEAN_CTX_GATEWAY_STORE_MAX_MB", "1");
+    assert!(
+        !proven_full(dir),
+        "a full stamp of a smaller ceiling is stale"
+    );
+    write_entry(dir, 900).expect("admitted under the ceiling that applies");
+
+    let usage = super::super::capacity::usage_in(dir, 1).unwrap();
+    assert!(!refuses_entries(dir, &usage), "{usage:?}");
+    // Against the ceiling the pass judged by, it is (still) full.
+    let tight = super::super::capacity::Usage {
+        limit_bytes: small.ceiling_bytes,
+        ..usage
+    };
+    assert!(refuses_entries(dir, &tight), "{tight:?}");
+
+    // A stamp of an older version carries no bytes: it proves nothing.
+    std::fs::write(
+        dir.join(".maintenance"),
+        serde_json::to_vec(&serde_json::json!({"store": identity(dir), "full": true})).unwrap(),
+    )
+    .unwrap();
+    assert!(!proven_full_under(dir, small.ceiling_bytes));
 }
 
 fn write_entry(dir: &Path, n: u32) -> Result<(), String> {
@@ -253,18 +303,23 @@ fn a_ledger_that_understates_is_recounted_and_the_store_brought_down() {
     write_entry(dir, 101).expect("room after the pass");
 }
 
-/// A store of 100 000 files with a copied, overstated ledger, then with a
-/// stale one: the first write lists no directory — nothing is counted on
-/// the write path — and is stored. Counted operations, not wall-clock time,
-/// so a loaded machine cannot fail it; the times are printed only.
+/// A store whose copied ledger claims 250 056 files and 7 GiB, then a stale
+/// one: the first write lists no directory — nothing is counted on the write
+/// path — and is stored. Counted operations, not wall-clock time, so a loaded
+/// machine cannot fail it; the times are printed only. The store holds
+/// 2 000 real files: listings are counted, not timed, so the number of files
+/// changes no assertion. With 100 000 files (4.1 million entries listed by
+/// the swept sample) the test took longer than nextest's 300 s limit on a
+/// loaded Windows runner (#2214).
 #[test]
-fn the_first_write_to_a_store_of_100k_files_counts_nothing() {
+fn the_first_write_to_an_overbooked_store_counts_nothing() {
+    const FILES: u32 = 2_000;
     let _data = crate::core::data_dir::isolated_data_dir();
     let store = tempfile::tempdir().unwrap();
     let dir = store.path();
     let receipts = dir.join("receipts");
     std::fs::create_dir_all(&receipts).unwrap();
-    for n in 0..100_000u32 {
+    for n in 0..FILES {
         std::fs::write(receipts.join(format!("{}.json.zst", hex(n))), [0u8; 64]).unwrap();
     }
     claim_ledger(dir, 7 << 30, 250_056);
@@ -286,7 +341,7 @@ fn the_first_write_to_a_store_of_100k_files_counts_nothing() {
     }
 
     // A receipt write lists no directory: the sweep for orphaned temps
-    // listed all 100 000 receipts on every write, under the ledger lock.
+    // listed every receipt on every write, under the ledger lock.
     let p50 = |swept: bool, first: u32| {
         crate::core::atomic_fs::listings::take();
         let mut took: Vec<Duration> = (first..first + 41)
@@ -319,7 +374,9 @@ fn the_first_write_to_a_store_of_100k_files_counts_nothing() {
     };
     let (swept, swept_listings) = p50(true, 300_000);
     let (unswept, unswept_listings) = p50(false, 400_000);
-    eprintln!("receipt write p50 in a 100k store: swept {swept:?}, unswept {unswept:?}");
+    eprintln!(
+        "receipt write p50 in a store of {FILES} files: swept {swept:?}, unswept {unswept:?}"
+    );
     assert!(
         swept_listings >= 41,
         "the sweep lists the store: {swept_listings}"
@@ -393,7 +450,8 @@ fn passes_cut_short_after_a_few_batches_converge_across_restarts() {
         ENDS_AFTER.with(|left| left.set(None));
         match pass {
             Ok(done) => {
-                done.unwrap();
+                // A skipped pass is no pass: the lock the cut one held is gone.
+                assert!(!done.unwrap().skipped, "run {runs} was skipped");
                 break;
             }
             // Cut short: no stamp, and the next process continues.
@@ -407,4 +465,426 @@ fn passes_cut_short_after_a_few_batches_converge_across_restarts() {
     assert!(own_stamp(dir).is_some() && !dir.join(".maintenance.cursor").exists());
     let (bytes, _) = super::super::capacity::count_for_test(dir);
     assert_eq!(super::super::capacity::booked_bytes(dir).unwrap(), bytes);
+}
+
+/// A pass that ends releases the store's lock although a copy of the lock
+/// file is still open elsewhere: a child process another thread spawned
+/// during the pass holds one until its program starts. Before, the next pass
+/// was skipped as if another were running (seen as a flaky
+/// `passes_cut_short_after_a_few_batches_converge_across_restarts`).
+#[test]
+fn a_pass_releases_its_lock_while_a_spawned_child_holds_the_lock_file() {
+    let store = tempfile::tempdir().unwrap();
+    let dir = store.path();
+    let lock = try_take_pass_lock(dir).unwrap().expect("the lock is free");
+    // What a spawned child inherits: the same open file, not a new one.
+    let child_copy = lock.try_clone().unwrap();
+    assert!(
+        try_take_pass_lock(dir).unwrap().is_none(),
+        "the lock is held"
+    );
+    // The pass ends, also when it unwinds.
+    let unwound = std::panic::catch_unwind(move || {
+        let _held = lock;
+        panic!("the pass ended");
+    });
+    assert!(unwound.is_err());
+    let next = maintain_in(dir, SystemTime::now(), policy(None)).unwrap();
+    assert!(!next.skipped, "the ended pass still holds the store");
+    drop(child_copy);
+}
+
+/// Move a bookkeeping file's time `back` into the past.
+fn backdate(path: &Path, back: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - back))
+        .unwrap();
+}
+
+const MINUTE: Duration = Duration::from_mins(1);
+
+/// A pass the process could not finish (killed mid-walk) is an attempt: the
+/// next process does not count the whole store again at once — not hourly,
+/// and an urgent pass backs off as for a fruitless one. Before, an
+/// unstamped store was due at every request.
+#[test]
+fn an_unfinished_pass_is_an_attempt_and_is_not_rerun_at_once() {
+    let store = tempfile::tempdir().unwrap();
+    let dir = store.path();
+    for n in 0..600 {
+        receipt(dir, n, "json.zst", 64, 45);
+    }
+    assert!(pass_due(dir, false), "a store never maintained is due");
+    ENDS_AFTER.with(|left| left.set(Some(1)));
+    let pass = std::panic::catch_unwind(|| maintain_in(dir, SystemTime::now(), policy(None)));
+    ENDS_AFTER.with(|left| left.set(None));
+    assert!(pass.is_err(), "the pass was not cut short");
+    assert!(own_stamp(dir).is_none() && dir.join(STARTED).exists());
+
+    assert!(!pass_due(dir, false), "an hourly pass reruns a crashed one");
+    assert!(
+        !pass_due(dir, true),
+        "an urgent pass reruns a crashed one at once"
+    );
+    // One aborted attempt: an urgent pass waits two minutes, not one.
+    backdate(&dir.join(STARTED), MINUTE + Duration::from_secs(30));
+    assert!(!pass_due(dir, true));
+    backdate(&dir.join(STARTED), 2 * MINUTE + Duration::from_secs(5));
+    assert!(pass_due(dir, true));
+    assert!(!pass_due(dir, false));
+
+    // A second crash in a row doubles it again.
+    ENDS_AFTER.with(|left| left.set(Some(1)));
+    let pass = std::panic::catch_unwind(|| maintain_in(dir, SystemTime::now(), policy(None)));
+    ENDS_AFTER.with(|left| left.set(None));
+    assert!(pass.is_err());
+    backdate(&dir.join(STARTED), 3 * MINUTE);
+    assert!(!pass_due(dir, true), "two aborted passes: four minutes");
+    backdate(&dir.join(STARTED), 4 * MINUTE + Duration::from_secs(5));
+    assert!(pass_due(dir, true));
+
+    // A pass that finishes clears the record and the count.
+    maintain_in(dir, SystemTime::now(), policy(None)).unwrap();
+    assert!(!dir.join(STARTED).exists());
+    let (stamp, _) = own_stamp(dir).unwrap();
+    assert_eq!(stamp.fruitless, 0, "{stamp:?}");
+    backdate(&dir.join(STAMP), MINUTE + Duration::from_secs(5));
+    assert!(pass_due(dir, true));
+}
+
+/// A store full of protected evidence: a pass frees nothing, so the urgent
+/// passes every write that does not fit asks for back off — one, two, four
+/// minutes, up to the hourly pass — instead of counting every file of the
+/// store every minute. A pass that frees something resets the backoff.
+#[test]
+fn a_full_store_that_frees_nothing_backs_off_urgent_passes() {
+    let store = tempfile::tempdir().unwrap();
+    let dir = store.path();
+    for n in 0..4 {
+        receipt(dir, n, "json.zst", 32 * 1024, 0);
+    }
+    let full = Policy {
+        ceiling_bytes: Some(64 * 1024),
+        ..policy(Some(1))
+    };
+    let done = maintain_in(dir, SystemTime::now(), full).unwrap();
+    assert!(done.full && done.freed_bytes == 0, "{done:?}");
+    assert_eq!(own_stamp(dir).unwrap().0.fruitless, 1);
+    // Before: due again after one minute, whatever the last pass found.
+    backdate(&dir.join(STAMP), MINUTE + Duration::from_secs(30));
+    assert!(
+        !pass_due(dir, true),
+        "a fruitless full pass reran after a minute"
+    );
+    backdate(&dir.join(STAMP), 2 * MINUTE + Duration::from_secs(5));
+    assert!(pass_due(dir, true));
+
+    maintain_in(dir, SystemTime::now(), full).unwrap();
+    assert_eq!(own_stamp(dir).unwrap().0.fruitless, 2);
+    backdate(&dir.join(STAMP), 3 * MINUTE);
+    assert!(!pass_due(dir, true));
+    backdate(&dir.join(STAMP), 4 * MINUTE + Duration::from_secs(5));
+    assert!(pass_due(dir, true));
+    assert!(!pass_due(dir, false), "the hourly pass keeps its hour");
+
+    // Never later than the hourly pass, however many in a row.
+    assert_eq!(interval(true, 0), MINUTE);
+    assert_eq!(interval(true, 3), 8 * MINUTE);
+    assert_eq!(interval(true, 40), MAINTAIN_EVERY);
+    assert_eq!(interval(false, 0), MAINTAIN_EVERY);
+
+    // Room made (old evidence that may go): the next pass frees it and the
+    // urgent interval is a minute again.
+    receipt(dir, 9, "json.zst", 32 * 1024, 5);
+    let done = maintain_in(dir, SystemTime::now(), full).unwrap();
+    assert!(done.removed > 0, "{done:?}");
+    assert_eq!(own_stamp(dir).unwrap().0.fruitless, 0);
+}
+
+/// A small JSON record at `sub/<name>.json`, `days_old` old.
+fn record(dir: &Path, sub: &str, name: &str, body: &serde_json::Value, days_old: u64) -> PathBuf {
+    let path = dir.join(sub).join(format!("{name}.json"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(body).unwrap()).unwrap();
+    age_file(&path, days_old);
+    path
+}
+
+/// Every file and directory below `root`: path, size and time — a change of
+/// any of them, or a file added or removed, changes the snapshot.
+fn snapshot(root: &Path) -> Vec<(PathBuf, u64, Option<SystemTime>, bool)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).unwrap().flatten() {
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+            out.push((
+                entry.path(),
+                if meta.is_dir() { 0 } else { meta.len() },
+                meta.is_file().then(|| meta.modified().unwrap()),
+                meta.is_dir(),
+            ));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn digest(n: u32) -> String {
+    format!("sha256:{}", hex(n))
+}
+
+/// A store with an expired receipt and its whole egress lifecycle, orphans
+/// of receipts already gone, live and young records, a crashed write's temp
+/// and a plain receipt to pack. Returns what a pass must remove and what it
+/// must keep.
+struct Fixture {
+    removed: Vec<(Action, PathBuf)>,
+    kept: Vec<PathBuf>,
+}
+
+fn lifecycle_store(dir: &Path) -> Fixture {
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    // Receipt 1 is expired: it goes with its trace, its egress lifecycle and
+    // its output index.
+    removed.push((Action::Receipt, receipt(dir, 1, "json.zst", 2048, 45)));
+    removed.push((
+        Action::Sidecar,
+        record(dir, "traces", &hex(1), &serde_json::json!({}), 45),
+    ));
+    removed.push((
+        Action::OrphanEgress,
+        record(
+            dir,
+            "egress/admissions",
+            &hex(60),
+            &serde_json::json!({"decision_receipt_digest": digest(1)}),
+            45,
+        ),
+    ));
+    removed.push((
+        Action::OrphanEgress,
+        record(
+            dir,
+            "egress/decisions",
+            &hex(1),
+            &serde_json::json!({"schema_version": 1, "admission_digest": digest(60)}),
+            45,
+        ),
+    ));
+    removed.push((
+        Action::OrphanEgress,
+        record(
+            dir,
+            &format!("egress/attempts/{}", hex(60)),
+            "1",
+            &serde_json::json!({"schema_version": 1, "observation_digest": digest(61)}),
+            45,
+        ),
+    ));
+    removed.push((
+        Action::OrphanEgress,
+        record(
+            dir,
+            "egress/observations",
+            &hex(61),
+            &serde_json::json!({"admission_receipt_digest": digest(60)}),
+            45,
+        ),
+    ));
+    removed.push((
+        Action::OrphanOutput,
+        index(dir, "outputs", &hex(70), &[1], 45),
+    ));
+    // Orphans of a receipt (50) gone before this pass.
+    removed.push((
+        Action::OrphanSidecar,
+        record(dir, "observed", &hex(50), &serde_json::json!({}), 3),
+    ));
+    removed.push((
+        Action::OrphanOutput,
+        index(dir, "outputs", &hex(71), &[50], 3),
+    ));
+    // A crashed write's temp.
+    let temp = dir
+        .join("receipts")
+        .join(format!(".{}.json.zst.lean-ctx.tmp.4294967294.1", hex(9)));
+    std::fs::write(&temp, [0u8; 300]).unwrap();
+    age_file(&temp, 1);
+    removed.push((Action::Temporary, temp));
+
+    // Receipt 2 stays, with everything that refers to it.
+    kept.push(receipt(dir, 2, "json.zst", 2048, 5));
+    kept.push(record(dir, "traces", &hex(2), &serde_json::json!({}), 5));
+    kept.push(record(
+        dir,
+        "egress/admissions",
+        &hex(62),
+        &serde_json::json!({"decision_receipt_digest": digest(2)}),
+        5,
+    ));
+    kept.push(record(
+        dir,
+        &format!("egress/attempts/{}", hex(62)),
+        "1",
+        &serde_json::json!({"schema_version": 1, "observation_digest": digest(63)}),
+        5,
+    ));
+    kept.push(record(
+        dir,
+        "egress/observations",
+        &hex(63),
+        &serde_json::json!({"admission_receipt_digest": digest(62)}),
+        5,
+    ));
+    kept.push(index(dir, "outputs", &hex(72), &[1, 2], 5));
+    // A failed admission names no receipt: kept.
+    kept.push(record(
+        dir,
+        "egress/admissions",
+        &hex(64),
+        &serde_json::json!({"decision_receipt_digest": null}),
+        45,
+    ));
+    // Young orphans stay inside the protected window.
+    kept.push(record(dir, "traces", &hex(51), &serde_json::json!({}), 0));
+    kept.push(index(dir, "outputs", &hex(73), &[51], 0));
+    // Unreadable records are never orphans.
+    for (sub, name) in [
+        ("egress/admissions", hex(65)),
+        ("egress/observations", hex(66)),
+        ("outputs", hex(74)),
+    ] {
+        let path = dir.join(sub).join(format!("{name}.json"));
+        std::fs::write(&path, b"not json").unwrap();
+        age_file(&path, 45);
+        kept.push(path);
+    }
+    // What a pass never touches.
+    std::fs::write(dir.join("receipt.key"), [7u8; 32]).unwrap();
+    kept.push(dir.join("receipt.key"));
+    kept.push(record(
+        dir,
+        "roots",
+        "r",
+        &serde_json::json!({"root": "/p"}),
+        45,
+    ));
+    Fixture { removed, kept }
+}
+
+/// A dry run lists, with paths and bytes, what a pass would remove and
+/// changes nothing: no file removed, written or touched, no lock, stamp,
+/// cursor or ledger. The real pass then removes exactly that list.
+#[test]
+fn a_dry_run_lists_what_a_pass_removes_and_changes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("gateway");
+    std::fs::create_dir_all(&dir).unwrap();
+    let audit = root.path().join("audit").join("trail.jsonl");
+    std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    std::fs::write(&audit, b"{\"anchor\":1}\n").unwrap();
+    let fixture = lifecycle_store(&dir);
+    let plain = receipt(&dir, 3, "json", 1024, 2);
+
+    let before = snapshot(root.path());
+    let plan = plan_in(&dir, SystemTime::now(), policy(None)).unwrap();
+    assert_eq!(snapshot(root.path()), before, "a dry run changed the store");
+    for bookkeeping in [STAMP, LOCK, CURSOR, STARTED, ".usage.json", ".usage.lock"] {
+        assert!(!dir.join(bookkeeping).exists(), "{bookkeeping} written");
+    }
+
+    assert!(plan.dry_run && !plan.skipped);
+    let mut listed: Vec<(Action, PathBuf)> = plan
+        .planned
+        .iter()
+        .filter(|item| item.action != Action::Pack)
+        .map(|item| (item.action, item.path.clone()))
+        .collect();
+    listed.sort();
+    let mut expected = fixture.removed.clone();
+    expected.sort();
+    assert_eq!(listed, expected);
+    for item in &plan.planned {
+        assert_eq!(item.bytes, std::fs::metadata(&item.path).unwrap().len());
+    }
+    assert!(
+        plan.planned
+            .iter()
+            .any(|item| item.action == Action::Pack && item.path == plain)
+    );
+    assert_eq!((plan.removed, plan.packed, plan.removed_orphans), (1, 1, 7));
+    let freed: u64 = plan
+        .planned
+        .iter()
+        .filter(|item| !matches!(item.action, Action::Pack | Action::Temporary))
+        .map(|item| item.bytes)
+        .sum();
+    assert_eq!(plan.freed_bytes, freed);
+    assert!(
+        plan.largest_receipt_bytes >= 2048,
+        "{}",
+        plan.largest_receipt_bytes
+    );
+
+    // The real pass does what the plan said, and nothing else.
+    let done = maintain_in(&dir, SystemTime::now(), policy(None)).unwrap();
+    assert!(!done.dry_run && done.planned.is_empty());
+    assert_eq!(
+        (done.removed, done.removed_orphans),
+        (plan.removed, plan.removed_orphans)
+    );
+    assert_eq!(done.freed_bytes, plan.freed_bytes);
+    for (_, path) in &fixture.removed {
+        assert!(!path.exists(), "{} stays", path.display());
+    }
+    for path in &fixture.kept {
+        assert!(path.exists(), "{} was removed", path.display());
+    }
+    assert!(
+        !dir.join("egress/attempts").join(hex(60)).exists(),
+        "the emptied attempts directory stays"
+    );
+    assert_eq!(std::fs::read(&audit).unwrap(), b"{\"anchor\":1}\n");
+    let (bytes, _) = super::super::capacity::count_for_test(&dir);
+    assert_eq!(super::super::capacity::booked_bytes(&dir).unwrap(), bytes);
+    // Nothing left for a second pass, and a dry run agrees.
+    let again = plan_in(&dir, SystemTime::now(), policy(None)).unwrap();
+    assert!(again.planned.is_empty(), "{:?}", again.planned);
+}
+
+/// A dry run of a store that does not exist creates none.
+#[test]
+fn a_dry_run_of_a_missing_store_creates_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("gateway");
+    let plan = plan_in(&dir, SystemTime::now(), policy(None)).unwrap();
+    assert!(plan.dry_run && plan.planned.is_empty());
+    assert!(!dir.exists());
+}
+
+/// A plain receipt over the bound of one receipt is not loaded.
+#[test]
+fn a_receipt_over_its_bound_is_not_loaded() {
+    let store = tempfile::tempdir().unwrap();
+    let dir = store.path();
+    let receipts = dir.join("receipts");
+    std::fs::create_dir_all(&receipts).unwrap();
+    let path = receipts.join(format!("{}.json", hex(5)));
+    // Sparse: the bound is checked without writing 64 MB.
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(MAX_RECEIPT_BYTES + 1)
+        .unwrap();
+    assert!(matches!(
+        super::super::load_in(dir, &hex(5)),
+        Err(super::super::LoadError::Unreadable)
+    ));
 }

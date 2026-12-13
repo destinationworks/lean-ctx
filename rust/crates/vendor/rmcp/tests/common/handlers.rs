@@ -115,8 +115,8 @@ impl TestServer {
 
 impl ServerHandler for TestServer {
     #[allow(deprecated)]
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_logging().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_logging().build())
     }
 
     #[allow(deprecated)]
@@ -133,7 +133,7 @@ impl ServerHandler for TestServer {
                         "message": "Failed to process request",
                         "error_code": "E1001",
                         "error_details": "Connection timeout",
-                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                        "timestamp": lean_ctx_time::UtcDateTime::now().to_rfc3339(),
                     }),
                     Some("error_handler".to_string()),
                 ),
@@ -146,7 +146,7 @@ impl ServerHandler for TestServer {
                             "request_id": "req-123",
                             "user_id": "user-456"
                         },
-                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                        "timestamp": lean_ctx_time::UtcDateTime::now().to_rfc3339(),
                     }),
                     Some("debug_logger".to_string()),
                 ),
@@ -159,14 +159,14 @@ impl ServerHandler for TestServer {
                             "average_latency_ms": 45,
                             "error_rate": 0.01
                         },
-                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                        "timestamp": lean_ctx_time::UtcDateTime::now().to_rfc3339(),
                     }),
                     Some("monitoring".to_string()),
                 ),
                 _ => (
                     serde_json::json!({
                         "message": format!("Message at level {:?}", request.level),
-                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                        "timestamp": lean_ctx_time::UtcDateTime::now().to_rfc3339(),
                     }),
                     None,
                 ),

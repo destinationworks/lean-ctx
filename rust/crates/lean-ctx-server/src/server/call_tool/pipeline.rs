@@ -170,7 +170,7 @@ pub(in crate::server) async fn dispatch_primitive(
                     .flatten();
                 if let Some((inner_name, inner_args)) = semantic {
                     let fingerprint = inner_args.map_or_else(String::new, |args| {
-                        lean_ctx::core::loop_detection::LoopDetector::fingerprint(
+                        lean_ctx_ext::core::loop_detection::LoopDetector::fingerprint(
                             &serde_json::Value::Object(args),
                         )
                     });
@@ -223,7 +223,7 @@ pub(in crate::server) async fn reversible_post_process(
     machine_readable: bool,
     auto_context: Option<String>,
     throttle_warning: Option<String>,
-    mut decision_context: Option<lean_ctx::core::decision_loop_runtime::TaskContext>,
+    mut decision_context: Option<lean_ctx_ext::core::decision_loop_runtime::TaskContext>,
     primitive: McpPrimitive,
 ) -> Result<McpProcessed, ErrorData> {
     let raw = match primitive {
@@ -318,7 +318,7 @@ pub(in crate::server) async fn reversible_post_process(
 
     let task_profile = {
         let session = server.session.read().await;
-        lean_ctx::core::decision_loop_runtime::DecisionLoopRuntime::get_or_init()
+        lean_ctx_ext::core::decision_loop_runtime::DecisionLoopRuntime::get_or_init()
             .profile_for_session(&session.id)
     };
     let background_status = shell_outcome
@@ -370,7 +370,15 @@ pub(in crate::server) async fn reversible_post_process(
         let arg_bypass = helpers::get_bool(delivery_args, "bypass").unwrap_or(false);
         arg_raw || arg_bypass || lean_ctx::core::runtime_flags::raw_enabled()
     };
+    // #2284: a `cat` of the tee copy a marker names is the recovery itself.
+    // Digesting it, or holding it to the 4096-token turn budget, cut almost
+    // every copy a second time and pointed at yet another archive; it passes
+    // like dataset output, up to the verbatim cap, as `ctx_expand` does.
+    let reads_recovery_copy = delivery_name == "ctx_shell"
+        && helpers::get_str(delivery_args, "command")
+            .is_some_and(|command| lean_ctx::core::recovery::reads_recovery_copy(&command));
     let is_raw_shell = explicit_verbatim_shell
+        || reads_recovery_copy
         || (delivery_name == "ctx_shell"
             && (inline_shell
                 // #1260: dataset output (sqlite3/psql/jq/`gh --json`) is destroyed,
@@ -666,7 +674,7 @@ pub(in crate::server) async fn reversible_post_process(
     if firewalled {
         result_text = crate::server::execute::keep_notice(shell_notice, result_text);
         // K10: served truncated, by output class (never the command).
-        use lean_ctx_hive::metrics_v2::signals;
+        use lean_ctx_cloud::metrics_v2::signals;
         signals::truncated(&signals::output_filter(name));
     }
 
@@ -694,8 +702,8 @@ pub(in crate::server) async fn reversible_post_process(
             0,
             None,
         );
-        lean_ctx::core::metering::MeterStore::append_best_effort(
-            lean_ctx::core::metering::MeterEntry::new(name, 0, 0, firewall_saved_tokens as u64),
+        lean_ctx_ext::core::metering::MeterStore::append_best_effort(
+            lean_ctx_ext::core::metering::MeterEntry::new(name, 0, 0, firewall_saved_tokens as u64),
         );
         let digest_tokens = lean_ctx::core::tokens::count_tokens(&result_text) as u64;
         lean_ctx::core::savings_tracker::record_compression(
@@ -721,7 +729,7 @@ pub(in crate::server) async fn reversible_post_process(
     // Behavior nudge (turn economy / heavy reads, #848 follow-up): observe
     // every call so chain detection stays complete; append the budgeted
     // one-line hint only to plain, non-firewalled results.
-    if let Some(hint) = lean_ctx::core::behavior_nudge::observe(
+    if let Some(hint) = lean_ctx_ext::core::behavior_nudge::observe(
         name,
         args,
         lean_ctx::core::tokens::count_tokens(&result_text),
@@ -837,13 +845,18 @@ pub(in crate::server) async fn reversible_post_process(
     // Gated on `!machine_readable` (short-circuits before the swap) so a
     // json-first call does not consume this once-per-session slot for a tip
     // we would immediately discard; it then surfaces on the next call.
+    // rc7-13: rules steering is for an agent host, an MCP client that named
+    // itself in `initialize`. A caller with no client name (the app over
+    // `/v1/tools/call`, the CLI) parses the answer: it consumes neither slot,
+    // so a named host on the same server still gets its self-heal or tip.
+    let client = server.client_name.read().await.clone();
     if !machine_readable
+        && !client.is_empty()
         && !server
             .rules_stale_checked
             .swap(true, std::sync::atomic::Ordering::Relaxed)
     {
-        let client = server.client_name.read().await.clone();
-        if !client.is_empty() && lean_ctx::rules_inject::check_rules_freshness(&client).is_some() {
+        if lean_ctx::rules_inject::check_rules_freshness(&client).is_some() {
             // Self-heal: auto-refresh the rules on disk instead of asking
             // the user to run setup manually (#2365). The rewrite is
             // idempotent and cheap; run it off the async runtime.
@@ -1207,7 +1220,7 @@ pub(in crate::server) async fn reversible_post_process(
     // content, tell it once (cooldown-limited, stable text per #498).
     if !skip_checkpoint
         && lean_ctx::core::protocol::meta_visible()
-        && let Some(nudge) = lean_ctx::core::output_echo::take_pending_nudge()
+        && let Some(nudge) = lean_ctx_ext::core::output_echo::take_pending_nudge()
     {
         result_text.push_str(&nudge);
     }
@@ -1223,6 +1236,18 @@ pub(in crate::server) async fn reversible_post_process(
     {
         result_text.push_str("\n\n");
         result_text.push_str(&hint);
+    }
+
+    // §37: an unanswered Cloud directive (plan update, changed team
+    // decision) rides on every answer until the agent acks it. State-
+    // triggered and byte-stable per #498; `ctx_agent` shows it in read/wait.
+    if !skip_checkpoint
+        && lean_ctx::core::protocol::meta_visible()
+        && let Some(agent_id) = server.agent_id.read().await.clone()
+        && let Some(lines) = lean_ctx::core::agents::pending_suffix_for(&agent_id)
+    {
+        result_text.push_str("\n\n");
+        result_text.push_str(&lines);
     }
 
     // #1020: tool-calls.log is now written on the dispatch path
@@ -1266,7 +1291,7 @@ pub(in crate::server) async fn reversible_post_process(
     // because it is budget policy, not pipeline sequencing.
     result_text = lean_ctx::core::budget::enforce_turn_budget(
         &result_text,
-        verbatim_requested(delivery_name, delivery_args),
+        verbatim_requested(delivery_name, delivery_args) || reads_recovery_copy,
         recovery_line.as_deref(),
         name,
     );
@@ -1316,7 +1341,7 @@ pub(in crate::server) async fn reversible_post_process(
         &delivered_blocks,
     );
     let has_dynamic = had_auto_context || had_throttle_warning;
-    let mut meta = rmcp::model::Meta::new();
+    let mut meta = rmcp::model::MetaObject::new();
     meta.0.insert(
         "cache_hint".to_owned(),
         serde_json::Value::String(if has_dynamic { "ephemeral" } else { "stable" }.to_owned()),

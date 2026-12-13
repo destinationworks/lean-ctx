@@ -32,7 +32,7 @@ BYPASS_PATHS = [
     "WebSocket path",
 ]
 STATUSES = {"proven", "external", "open"}
-TARGETS = {"lib": ["--lib"], "main": ["--test", "main"]}
+TARGETS = {"lib": ["--lib", "--all-features"], "main": ["--test", "main", "--all-features"]}  # fork: slim default build compiles the proxy tests out
 
 
 def fail(message):

@@ -4,11 +4,16 @@
 
 use super::lifecycle::spawn_proxy_if_needed;
 use anyhow::Result;
-use lean_ctx::{core, mcp_stdio};
+use lean_ctx_ext::{core, mcp_stdio};
 use lean_ctx_server::tools;
 
 pub(super) fn run_mcp_server() -> Result<()> {
     use rmcp::ServiceExt;
+
+    // First, before anything can write to stderr: a host that never drains
+    // its stderr pipe must not be able to block this server (#2300).
+    #[cfg(unix)]
+    super::stderr_pump::install();
 
     // Host-only startup configuration. The MCP stream cannot supply authority.
     let receipt_host = lean_ctx_server::server::native_receipts::load_configured_host_authority()
@@ -106,6 +111,9 @@ pub(super) fn run_mcp_server() -> Result<()> {
     let result = rt.block_on(async {
         core::logging::init_mcp_logging();
         core::protocol::set_mcp_context(true);
+        // Observations never block dispatch; the request ledger publishes
+        // for `lean-ctx doctor` (#2196, #2197).
+        core::request_ledger::start_serving("mcp-stdio");
 
         tracing::info!(
             "lean-ctx v{} MCP server starting",
@@ -226,6 +234,7 @@ pub(super) fn run_mcp_server() -> Result<()> {
         // session's usage reaches the server today (bounded network wait).
         let stage = std::time::Instant::now();
         let _ = tokio::task::spawn_blocking(|| {
+            lean_ctx_server::server::client_sessions::ended();
             core::telemetry_features::record_mcp_session_end();
             lean_ctx::core::telemetry_send::send_telemetry(
                 core::telemetry_aggregate::SendTrigger::Exit,
@@ -241,6 +250,12 @@ pub(super) fn run_mcp_server() -> Result<()> {
         // with the CLI tool arms and the parent watchdog so they can't drift (#550).
         core::tool_lifecycle::flush_all_at_exit();
         core::efficacy::capture();
+        // One-time first-session result, after the final flush so the numbers
+        // include this session. stderr only, never a tool output body (#498).
+        if let Some(line) = lean_ctx::core::stats::first_session_exit_notice() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
         lean_ctx_server::tools::shutdown_stage("final flush", stage);
 
         Ok(())
@@ -393,6 +408,7 @@ fn spawn_parent_watchdog() {
                         // Same flush set as the clean shutdown path (#550) — the
                         // hand-rolled copy here used to miss the predictor + feedback.
                         core::tool_lifecycle::flush_all_at_exit();
+                        lean_ctx_server::server::client_sessions::ended();
                         core::telemetry_features::record_mcp_session_end();
                         lean_ctx::core::telemetry_send::send_telemetry(
                             core::telemetry_aggregate::SendTrigger::Exit,

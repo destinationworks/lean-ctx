@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::cli::common::{CliToolRun, Printable};
-use lean_ctx::core::context_bundle::{
+use lean_ctx_ext::core::context_bundle::{
     self, BundleOptions, DEFAULT_KNOWLEDGE_CATEGORIES, Unit, parse_limit,
 };
 
@@ -496,20 +496,18 @@ fn deliver(args: &Args, root: &Path, released: String, again: &Again<'_>, headli
         } else {
             std::env::current_dir().unwrap_or_default().join(candidate)
         };
-        let path = match context_bundle::export::destination("ctx_pack", root, &candidate) {
-            Ok(path) => path,
-            Err(err) => cannot_write(output, &err),
-        };
         let document = text_for(Destination::File);
-        if let Err(err) = std::fs::write(path, &document) {
-            cannot_write(output, &err.to_string());
+        if let Err(err) =
+            context_bundle::export::write("ctx_pack", root, &candidate, document.as_bytes())
+        {
+            cannot_write(output, &err);
         }
         crate::cli::common::confirm_written_to_file(document.as_bytes());
         eprint_human(root_text, &format!("{headline} → {output}"));
     }
     if args.copy {
         let document = text_for(Destination::Clipboard);
-        if lean_ctx::core::share::copy_to_clipboard(&document) {
+        if lean_ctx_ext::core::share::copy_to_clipboard(&document) {
             crate::cli::common::confirm_copied_to_clipboard(&document);
             eprint_human(root_text, &format!("{headline} → clipboard"));
         } else {

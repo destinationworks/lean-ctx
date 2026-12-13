@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use chrono::Utc;
+use lean_ctx_time::UtcDateTime;
 
 #[cfg(feature = "embeddings")]
 use lean_ctx::core::embeddings::EmbeddingEngine;
@@ -12,6 +12,8 @@ mod changes;
 pub(crate) use changes::session_change_count;
 pub(crate) mod embeddings;
 pub(crate) use embeddings::*;
+pub mod fact_ids;
+pub mod freshness;
 mod linked;
 mod remember;
 pub use remember::*;
@@ -23,9 +25,11 @@ pub(crate) use search::*;
 mod consolidate;
 pub use consolidate::*;
 #[cfg(test)]
+mod cloud_guard_tests;
+#[cfg(test)]
 mod engine_tests;
 #[cfg(test)]
-mod hive_guard_tests;
+mod recall_window_tests;
 #[cfg(test)]
 mod tests;
 
@@ -88,6 +92,41 @@ pub fn handle_outcome(
     mode: Option<&str>,
     as_of: Option<&str>,
 ) -> Result<String, String> {
+    handle_outcome_windowed(
+        project_root,
+        action,
+        category,
+        key,
+        value,
+        query,
+        session_id,
+        pattern_type,
+        examples,
+        confidence,
+        mode,
+        as_of,
+        RecallWindow::default(),
+    )
+}
+
+/// [`handle_outcome`] with the window of a category listing (`recall` with
+/// `category`: per-call `limit`/`offset`, #2248). Other actions ignore it.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_outcome_windowed(
+    project_root: &str,
+    action: &str,
+    category: Option<&str>,
+    key: Option<&str>,
+    value: Option<&str>,
+    query: Option<&str>,
+    session_id: &str,
+    pattern_type: Option<&str>,
+    examples: Option<Vec<String>>,
+    confidence: Option<f32>,
+    mode: Option<&str>,
+    as_of: Option<&str>,
+    window: RecallWindow,
+) -> Result<String, String> {
     if let Err(error) = lean_ctx::core::knowledge::protection::current(project_root) {
         return Err(format!("Error: {error}"));
     }
@@ -95,7 +134,7 @@ pub fn handle_outcome(
         std::cell::RefCell::new(Some(std::path::PathBuf::from(project_root))),
         || {
     let declared = match action {
-        "recall" => Some(handle_recall(project_root, category, query, session_id, mode, as_of)),
+        "recall" => Some(handle_recall(project_root, category, query, session_id, mode, as_of, window)),
         "timeline" => Some(handle_timeline(project_root, category)),
         "search" => Some(handle_search(query, session_id)),
         _ => None,
@@ -166,6 +205,17 @@ pub fn handle_outcome(
     };
     let Ok(result) = lean_ctx::core::policy::content::protect_active(&result) else {
         return Err("Error: knowledge output withheld by current policy".to_string());
+    };
+    // A fact value that is a JSON document carries a credential member's
+    // secret nested (`{"token":["S"]}`) where the text rules cannot see it:
+    // the whole value of every such member is masked in every view.
+    let result = match lean_ctx::core::redaction::structured::mask_structured_text(&result) {
+        Ok(None) => result.to_string(),
+        Ok(Some(masked)) if !masked.still_carries_an_original() => masked.text,
+        Ok(Some(_)) => {
+            return Err("Error: knowledge output withheld: a masked value appears elsewhere".to_string());
+        }
+        Err(_) => return Err("Error: knowledge output withheld: not inspectable".to_string()),
     };
     // Stored knowledge is recovered text: every view of it passes the context
     // gateway under the current policy, including facts written before the
@@ -260,7 +310,7 @@ fn handle_feedback(
         } else {
             f.feedback_down = f.feedback_down.saturating_add(1);
         }
-        f.last_feedback = Some(Utc::now());
+        f.last_feedback = Some(UtcDateTime::now());
         Ok((
             f.quality_score(),
             f.feedback_up,
@@ -339,7 +389,7 @@ pub(crate) fn handle_judge(
         if src == tgt {
             return Err("Error: a fact is not judged against itself".to_string());
         }
-        let now = Utc::now();
+        let now = UtcDateTime::now();
 
         if verdict == "supersedes" {
             let tf = &mut knowledge.facts[tgt];
@@ -354,7 +404,7 @@ pub(crate) fn handle_judge(
             }
         }
         // J2: both stay current and both are marked until one supersedes the
-        // other. A Hive fact's state reaches Hive with the next sync
+        // other. A Cloud fact's state reaches Cloud with the next sync
         // (C0 1.9 section 3), which opens a task when nobody resolves it.
         if verdict == "contradicts" {
             use lean_ctx::core::knowledge::{FactReviewReason, FactReviewState};
@@ -552,7 +602,7 @@ fn handle_health(project_root: &str) -> String {
     let mut room_counts: std::collections::HashMap<String, (u32, f32)> =
         std::collections::HashMap::new();
 
-    let now = chrono::Utc::now();
+    let now = lean_ctx_time::UtcDateTime::now();
     for f in &current {
         let q = f.quality_score();
         total_quality += q;
@@ -699,7 +749,7 @@ fn handle_export(project_root: &str) -> String {
             }
             let data_dir = lean_ctx::core::data_dir::lean_ctx_data_dir()?;
             let export_dir = data_dir.join("exports").join("knowledge");
-            let ts = Utc::now().format("%Y%m%d-%H%M%S");
+            let ts = UtcDateTime::now().format("%Y%m%d-%H%M%S");
             let filename = format!(
                 "knowledge-{}-{ts}.json",
                 short_hash(&knowledge.project_hash)
@@ -707,6 +757,13 @@ fn handle_export(project_root: &str) -> String {
             let path = export_dir.join(filename);
             let mut json = serde_json::to_string_pretty(&knowledge)
                 .map_err(|_| "Export serialization failed")?;
+            // A fact value that is a JSON document: the whole value of every
+            // credential member in it is masked, as in every other view.
+            match lean_ctx::core::redaction::structured::mask_structured_text(&json) {
+                Ok(None) => {}
+                Ok(Some(masked)) if !masked.still_carries_an_original() => json = masked.text,
+                Ok(Some(_)) | Err(_) => return Err("export withheld: secret not maskable".into()),
+            }
             json.push('\n');
             admission.authorize_publication(authority)?;
             lean_ctx::config_io::write_atomic_with_backup(&path, &json)?;
@@ -1065,7 +1122,7 @@ fn handle_rooms(project_root: &str) -> String {
 
 fn handle_bridge_publish(project_root: &str, session_id: &str) -> String {
     let knowledge = ProjectKnowledge::load_or_create(project_root);
-    let published = lean_ctx::core::knowledge_bridge::KnowledgeBridge::mutate_locked(
+    let published = lean_ctx_ext::core::knowledge_bridge::KnowledgeBridge::mutate_locked(
         &knowledge.project_hash,
         |bridge| {
             (
@@ -1084,7 +1141,8 @@ fn handle_bridge_publish(project_root: &str, session_id: &str) -> String {
 
 fn handle_bridge_pull(project_root: &str, session_id: &str) -> String {
     let project_hash = lean_ctx::core::project_hash::hash_project_root(project_root);
-    let bridge = lean_ctx::core::knowledge_bridge::KnowledgeBridge::load_or_create(&project_hash);
+    let bridge =
+        lean_ctx_ext::core::knowledge_bridge::KnowledgeBridge::load_or_create(&project_hash);
     let entries = bridge.pull(session_id);
     if entries.is_empty() {
         return "No facts available from other agents.".to_string();
@@ -1096,8 +1154,8 @@ fn handle_bridge_pull(project_root: &str, session_id: &str) -> String {
     };
 
     let missing = |target: &ProjectKnowledge,
-                   entry: &lean_ctx::core::knowledge_bridge::BridgeEntry| {
-        let fact = lean_ctx::core::knowledge_bridge::KnowledgeBridge::entry_to_fact(entry);
+                   entry: &lean_ctx_ext::core::knowledge_bridge::BridgeEntry| {
+        let fact = lean_ctx_ext::core::knowledge_bridge::KnowledgeBridge::entry_to_fact(entry);
         let present = target
             .facts
             .iter()
@@ -1152,8 +1210,9 @@ fn handle_bridge_pull(project_root: &str, session_id: &str) -> String {
 
 fn handle_bridge_status(project_root: &str) -> String {
     let knowledge = ProjectKnowledge::load_or_create(project_root);
-    let bridge =
-        lean_ctx::core::knowledge_bridge::KnowledgeBridge::load_or_create(&knowledge.project_hash);
+    let bridge = lean_ctx_ext::core::knowledge_bridge::KnowledgeBridge::load_or_create(
+        &knowledge.project_hash,
+    );
     bridge.summary()
 }
 

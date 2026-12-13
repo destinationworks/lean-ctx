@@ -133,7 +133,7 @@ pub(super) struct Prepared {
 
 impl Prepared {
     // The Unix peer socket lives in the workspace; Windows uses a named pipe.
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub(super) fn path(&self) -> &Path {
         self.workspace.path()
     }
@@ -209,31 +209,46 @@ pub(super) fn prepare_binary(
             builder.tempdir()?
         }
     };
+    // #2203: stage beside the admitted installation, whose private ACL the
+    // install already established. %TEMP% (or a folder above it) commonly
+    // grants other principals write access — `C:\Temp`, managed profiles —
+    // and the private-directory check rightly refused it, so the Cockpit
+    // never started. The peer channel is a named pipe: no path length limit.
     #[cfg(windows)]
-    let temporary = {
-        let parent = crate::core::windows_private::Directory::create(
-            &std::env::temp_dir().join("leanctx-runtime-private"),
-        )?;
-        install::temporary_directory(parent.path(), "health-")?
-    };
+    let temporary = install::temporary_directory(root, ".run-")?;
     let directory = temporary.path().canonicalize()?;
     #[cfg(target_os = "linux")]
     let executable_directory = install::execution_directory(root)?;
     #[cfg(target_os = "linux")]
     let executable = executable_directory.path().join(name);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = root;
     #[cfg(not(target_os = "linux"))]
     let executable = directory.join(name);
     // Execute bytes authenticated above, not the separately mutable installed
     // inode. This is private process hygiene, not a hostile same-UID sandbox.
     install::write_new(&executable, binary, true)?;
-    let mut command = Command::new(&executable);
+    let command = runtime_command(&executable, &directory)?;
+    Ok((
+        Prepared {
+            workspace: temporary,
+            #[cfg(target_os = "linux")]
+            executable: executable_directory,
+        },
+        command,
+    ))
+}
+
+/// The runtime's process: its private directory as working directory, home
+/// and temporary directory, and a cleared environment with only what the OS
+/// itself needs.
+fn runtime_command(executable: &Path, directory: &Path) -> Result<Command> {
+    let mut command = Command::new(executable);
     command
-        .current_dir(&directory)
+        .current_dir(directory)
         .env_clear()
-        .env("HOME", &directory)
-        .env("TMPDIR", &directory);
+        .env("HOME", directory)
+        .env("TMPDIR", directory);
     // libdbus discovers the logged-in user's Secret Service through this
     // standard location. Never inherit a caller-selected remote D-Bus address.
     #[cfg(target_os = "linux")]
@@ -243,15 +258,42 @@ pub(super) fn prepare_binary(
         command.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
     }
     #[cfg(windows)]
-    command.env("TEMP", &directory).env("TMP", &directory);
-    Ok((
-        Prepared {
-            workspace: temporary,
-            #[cfg(target_os = "linux")]
-            executable: executable_directory,
-        },
-        command,
-    ))
+    {
+        use std::os::windows::process::CommandExt as _;
+        // Winsock resolves its service providers under %SystemRoot%: with a
+        // cleared environment a runtime cannot open any socket (WSAStartup
+        // fails with WSAEPROVIDERFAILEDINIT), so the Cockpit never binds its
+        // loopback port (#2203). The value comes from the OS, not from the
+        // caller's environment.
+        command
+            .env("TEMP", directory)
+            .env("TMP", directory)
+            .env("SystemRoot", windows_directory()?);
+        // The runtimes are console programs. Started from a process without a
+        // console (the detached Cockpit server), each start would otherwise
+        // open, and on exit close, a console window of its own (#2203).
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(command)
+}
+
+/// `CreateProcessW` flag: the child gets no console window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+/// The Windows directory as the OS reports it (the value of `%SystemRoot%`).
+#[cfg(windows)]
+fn windows_directory() -> std::io::Result<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buffer = vec![0_u16; 32_768];
+    // SAFETY: buffer is writable for the exact advertised WCHAR capacity.
+    let length =
+        unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&buffer[..length]))
 }
 
 /// Exact supported descriptions only; unknown capability sets never execute.
@@ -480,19 +522,93 @@ pub(super) fn supports_code_security(package: &VerifiedPackage) -> bool {
             })
 }
 
-pub(super) fn supports_protection(package: &VerifiedPackage) -> bool {
-    validate_capabilities(package).is_ok()
-        && package.description["capabilities"]
-            .as_array()
-            .is_some_and(|capabilities| {
-                capabilities.iter().any(|capability| capability ==
-                &serde_json::json!({"id": "pro.runtime.personal_protection", "version": "1.0.0"}))
-            })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2203: a runtime started with a cleared environment and no
+    /// `SystemRoot` cannot open a socket on Windows, so the Cockpit never
+    /// named its port. The OS value is set, nothing else is inherited.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_runtime_gets_the_system_root_and_nothing_inherited() {
+        // The environment alone: the private copy beside the installation
+        // has its own owner checks (see the #2203 test below).
+        let directory = tempfile::tempdir().unwrap();
+        let command = runtime_command(
+            &directory.path().join("leanctx-cockpit.exe"),
+            directory.path(),
+        )
+        .unwrap();
+        let envs: std::collections::BTreeMap<String, Option<String>> = command
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().to_ascii_uppercase(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let system_root = windows_directory().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            envs.get("SYSTEMROOT"),
+            Some(&Some(system_root.clone())),
+            "{envs:?}"
+        );
+        assert!(std::path::Path::new(&system_root).join("System32").is_dir());
+        let names: Vec<&str> = envs.keys().map(String::as_str).collect();
+        assert_eq!(names, ["HOME", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR"]);
+    }
+
+    /// #2203: the private copy lives beside the admitted installation. A
+    /// `%TEMP%` that grants other principals write access (`C:\Temp`,
+    /// managed profiles) refused the old `%TEMP%` staging with "DACL grants
+    /// an untrusted principal write or ownership access", and the Cockpit
+    /// never started.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_private_copy_ignores_a_shared_temp_gh2203() {
+        let _env = crate::core::data_dir::test_env_lock();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("runtime");
+        // The installation's own root, created as the install creates it. A
+        // host whose temporary folder is not the user's cannot hold it.
+        if let Err(error) = crate::core::windows_private::Directory::create(&root) {
+            eprintln!("skipped: no private root on this host ({error})");
+            return;
+        }
+        let shared = base.path().join("shared-temp");
+        std::fs::create_dir(&shared).unwrap();
+        // Authenticated Users may modify it, as on a shared `C:\Temp`.
+        let granted = std::process::Command::new("icacls")
+            .arg(&shared)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let previous = std::env::var_os("TEMP");
+        // SAFETY: serialized by the environment lock held above.
+        unsafe { std::env::set_var("TEMP", &shared) };
+        let prepared = prepare_binary(b"MZ", &root, "leanctx-cockpit.exe");
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TEMP", value),
+                None => std::env::remove_var("TEMP"),
+            }
+        }
+        let (prepared, _command) = prepared.expect("a shared %TEMP% must not block the copy");
+        // Compare canonical forms: Windows canonicalization adds the `\\?\` prefix.
+        let copy = prepared.path().canonicalize().unwrap();
+        let root = root.canonicalize().unwrap();
+        assert!(
+            copy.starts_with(&root),
+            "{} is not beside {}",
+            copy.display(),
+            root.display()
+        );
+        prepared.close().unwrap();
+    }
 
     fn described(capabilities: &serde_json::Value) -> VerifiedPackage {
         VerifiedPackage {

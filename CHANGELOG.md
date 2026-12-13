@@ -6,6 +6,2093 @@ Current positioning: [LeanCTX Engine — Context Gateway for AI Systems](docs/PO
 
 ## [Unreleased]
 
+## [3.12.17] — 2026-12-09
+
+### Fixed
+
+- **`cloud connect` without a terminal no longer accepts the runtime licence
+  for you.** An unattended or `--json` connect installs the proprietary
+  runtime only with `--accept-runtime` or an earlier acceptance; otherwise it
+  reports that the runtime awaits consent. A self-hosted or staging Cloud never
+  gets the production runtime channel.
+- **`update` refreshes only what is installed.** It renews an existing shell
+  hook or autostart unit and no longer installs new integrations on a
+  bare-binary install.
+- **The "not shared yet" hint works without an `origin` remote.** It now names
+  `lean-ctx cloud link <workspace>/<vault>`.
+- **`remember --ref` keeps its references.** The references reach the call and
+  the result is reported once.
+- **`init --agent pi` only claims what it wrote.** It uses the shared
+  project-rules guard and says "Created" only for a file it really wrote.
+- **Plain output when not a terminal.** `update`, onboarding and Docker hints no
+  longer print ANSI styling into pipes and logs.
+
+### Dependencies
+
+- serde 1.0.229 (yanked) → 1.0.230.
+
+## [3.12.16] — 2026-12-08
+
+### Fixed
+
+- **A project whose search index was once saved empty is indexed again
+  (#2301).** An index with no file counted as up to date for good, so after a
+  build that stopped at file 0 (memory pressure) or ran before the first source
+  file existed, `index build` reported 0 chunks while `index why` listed the
+  files as eligible. An empty index is now rebuilt as soon as the project has an
+  indexable file.
+
+## [3.12.15] — 2026-12-07
+
+### Fixed
+
+- **`ctx_patch` with `replace_all` edits a file the path jail admits outside
+  the project (#2308, reported by @HaleTom).** With `path_jail = false` or
+  `path_jail_scope = "home"`, `replace_all` refused such a file as outside the
+  rooted read boundary although `replace_unique` edited it. The bulk replace
+  now reads the file rooted at its own directory; the no-follow open, the size
+  cap and the gateway admission still apply.
+
+- **A symlinked config outside `$HOME` no longer crashes every command (#2309,
+  reported by @tryweb).** When `config.toml` was a symlink to a file outside
+  `$HOME`, the one-time config migration asked the config for
+  `allow_symlink_roots` before writing through it, which started the migration
+  again until the stack overflowed (SIGSEGV on Linux, no output). The nested
+  load no longer migrates; the write is refused as before and lean-ctx keeps
+  the file's values.
+
+### Security
+
+- **sqlite3, psql and mysql can no longer run programs past the shell
+  allowlist (#2310, reported by @kecsap).** `sqlite3 x.db ".shell id"` ran
+  any program although only `sqlite3` was allowed. sqlite3 now runs only in
+  safe mode (`-safe`) with known options; `psql -c` and `mysql -e` are refused
+  with `\!`, psql's backquotes and `\o |`, `\o :var`, `\g |`, `\w |`,
+  `COPY … TO/FROM PROGRAM` (client and server side), and mysql's `system`.
+  mysql/mariadb are refused with `--plugin-dir`, `--default-auth`, `--pager`,
+  `--defaults-file`, `--defaults-extra-file` and `--login-path`. An allowed
+  `openssl` is refused with the options that load an engine, a provider or a
+  config file. `PSQLRC`, `PSQL_PAGER`, `PSQL_EDITOR`, `MYSQL_HOME`,
+  `OPENSSL_CONF`, `OPENSSL_MODULES` and `OPENSSL_ENGINES` can no longer be set
+  on a command line. Script files (`psql -f`, `mysql < x.sql`) stay unchecked.
+
+## [3.12.14] — 2026-12-06
+
+### Changed
+
+- **Release notes and the crate version guard compare with the highest
+  published release below the new version.** They took the newest release by
+  date, so a backport published after a newer release would have become the
+  base. The release rehearsal does the same, and a multi-repo search test no
+  longer loads the embedding model, which had made CI runs time out at random.
+
+- **Release builds of the aarch64 musl target are probed on `main` before a tag.** The new `Release probe (aarch64-musl)` workflow builds that target exactly as the release does (same runner, swap and single cargo job) whenever the release workflow, Cargo manifests or toolchain change, so an out-of-memory build like the three lost v3.12.12 runs shows up before tagging. It publishes nothing, and a check keeps it identical to `release.yml`.
+
+### Fixed
+
+- **`lean-ctx mcp` no longer hangs when the client never reads its stderr
+  (#2300).** A client that starts the server with a stderr pipe it never drains,
+  as OpenCode 1.x does, let that pipe fill after about 64 KiB of log output; the
+  next log line then blocked the server and every tool call stopped answering.
+  The server now hands its stderr to a background writer through a bounded
+  buffer (256 KiB): a client that reads gets every line, one that does not
+  loses the oldest lines, marked once, and the server keeps answering. The
+  client's own stderr stays blocking.
+
+- **`ctx_url_read` stops refetching a URL that keeps failing.** After three
+  fetch failures of the same URL, further calls answer at once without a
+  network request: for 10 minutes after a client error such as HTTP 404, for
+  one minute after a server error, HTTP 408 or 429, a timeout or a connection
+  failure. The answer names the last error and says not to retry; a success
+  clears the URL. One install had sent almost 4000 failing reads of a dead URL
+  in a day.
+
+- **`ctx_expand` keeps archive ids across a root switch in the same connection (#2302)** — after a call such as `ctx_compose path=parent/b` moved the session to another project, an id handed out a moment earlier answered "not found or expired" and `action=list` showed nothing. An archive without a source binding that this connection stored under an earlier root now resolves again, by a request for that root under that root's own policy, and `list` names it. Source-bound and recovery copies still resolve only for the project whose authority they hold, and nothing is carried across under a Workspace. An id stored by some other project now says "belongs to another project" instead of "expired".
+
+- **`lean-ctx read -m full` prints the whole file whether or not a daemon runs (#2303)** — with a daemon up, the CLI handed the read to it as an MCP tool call, which cut it at the turn budget (~4096 tokens) and pointed at `ctx_expand`, a tool a terminal cannot call; without a daemon the same command printed the file whole. A read of the file's own text (`-m full`, a `lines:` range, the tail spelling) is now always served by the CLI itself. Compressed views (`auto`, `map`, `signatures`, …) still use the daemon.
+
+- **Long decimal fractions are no longer redacted as card numbers (#2304).** A
+  float printed with 16 fractional digits, such as a percentage in
+  `lean-ctx gain --json`, became `66.` followed by a card marker when its digits
+  passed the Luhn check, and the JSON no longer parsed. Digits directly after
+  `<number>.` now count as a fraction. A card after a label (`no.4…`), a
+  sentence end or inside a version string is still redacted.
+
+- **Agent shells run `lean-ctx compress` and `compress diff` again (#2305).**
+  The shell guard refused them as commands that could change lean-ctx's own
+  settings, policy or state, so the preview from #984 failed when an agent
+  called it. Both only print and now count as views, like `gain` or
+  `overview`.
+
+## [3.12.13] — 2026-12-04
+
+### Security
+
+- The Pi integration's development dependencies now resolve `cross-spawn` 7.1.2 (Windows command and argument injection, GHSA-w3gc-668g-rf8f, GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh), `minimatch` 11.0.9 (quadratic pattern compile time, GHSA-cf2h-pxjq-68xw) and `ws` 8.23.0 (memory exhaustion through automatic pong replies, GHSA-37g9-w4hg-h9qr) through npm overrides; `npm audit` reports no vulnerabilities. The published `pi-lean-ctx` package ships none of them; `@earendil-works/pi-coding-agent` stays at 1.5.0.
+
+### Fixed
+
+- **Claude Code in replace mode sees its per-folder instructions again.**
+  Claude Code loads some instructions only when it reads a file: the
+  `CLAUDE.md` and `CLAUDE.local.md` of a subfolder (a subfolder's `AGENTS.md`
+  in AGENTS.md projects) and `.claude/rules` files whose `paths:` match the
+  file. With the native Read denied, they never arrived. `ctx_read` now
+  delivers them once per session, including the YAML list and brace forms of
+  `paths:`, on Windows paths as well. The root instructions Claude Code loads
+  at launch are still not repeated.
+
+- **An idle MCP server gives the tokenizer tables back (#2291).** The
+  tokenizer tables (about 60 MB) stayed in every `lean-ctx mcp` process for
+  its whole life, and on Linux sat in swap while the server was idle. The
+  idle release now drops them too; the next token count loads them again.
+
+- **`node --test` runs are no longer reported as "mocha: 0 passed" (#2294).**
+  Any output containing " passing" or " failing" was taken for mocha, which
+  turned node:test runs, failures included, into a bogus summary. Mocha now
+  needs its own summary lines, and node:test runs (spec and TAP reporter) get
+  their own summary that keeps every failure in full; output cut before the
+  failure details stays uncompressed.
+
+- **`git log` and `git show` keep the file lists they were asked for
+  (#2298).** `--stat`, `--numstat`, `--name-only`, `--name-status` and
+  `--dirstat` now keep every file line of every commit, and formats such as
+  `--format=fuller` show the commit subject instead of the `AuthorDate:` line.
+
+- **OpenCode 2.x sees `ctx_read` and `ctx_search` again (#2295).** OpenCode
+  2.x exposes MCP servers through Code Mode by default, which hides part of
+  lean-ctx's tools. lean-ctx now writes `"codemode": false` on its server
+  entry when the installed OpenCode is 2.x or newer, keeps a value you set,
+  and leaves OpenCode 1.x configs without the key, which 1.x rejects.
+
+- **Clients without tool hooks get the tool mapping in their rules (#2296).**
+  The rules block told OpenCode and other hook-less clients that native calls
+  auto-route to `ctx_*` whenever shadow mode was on, which only clients with
+  tool hooks do. They now get the explicit tool mapping, like the MCP
+  instructions.
+
+- **The OpenCode guide matches the code (#2297).** Shadow mode is on by
+  default, permissions are written only with `hook_mode = "replace"` and their
+  value is `ask`, which `opencode run --auto` approves.
+
+## [3.12.12] — 2026-12-03
+
+### Security
+
+- **Allowing inline scripts counts as lowering protection.**
+  `shell_allow_inline_scripts` lets `ctx_shell` run code such as
+  `python3 -c` that leaves no file to audit. A Security Center plan that turns
+  it on now asks for confirmation, like `shell_allow_writes`, and the setting
+  is shown with the other shell protections.
+
+### Changed
+
+- **The full-output marker names the file-read tool first (#2284).**
+  A shortened result now says "open it with a file-read tool or `cat` it",
+  so an agent tries its own read tool before a shell command.
+
+### Fixed
+
+- **Six more config keys are described in the schema (#2283).**
+  `annotation_threshold_pct`, `compression_annotation`,
+  `progressive_signatures_max`, `proxy_allowed_hosts`,
+  `shell_allow_inline_scripts` and `shell_heavy_prefixes` were read by the
+  loader but had no schema entry. `config set` now accepts them, and the
+  configuration reference describes them.
+
+- **A full-output copy under a path with spaces is read whole too (#2284).**
+  When lean-ctx's state lies below a folder with a space (a home such as
+  `/Users/My Name`, or `Application Support`), the marker names the copy in
+  quotes; a `cat` of that quoted path was still shortened. Quoted and
+  backslash-escaped paths are now recognized like plain ones.
+
+- **A full-output copy read through the MCP tools comes back whole (#2284).**
+  A `cat` of the copy a marker names, run through `ctx_shell` or `ctx_call`,
+  was still cut by the 4096-token turn budget and pointed at another copy.
+  Such a read now gets the verbatim budget, like `ctx_expand`.
+
+- **Parallel Cloud state updates no longer give up on a busy lock.** Threads
+  of one process that update the same Cloud state file now wait in arrival
+  order, and only give up when the queue stops moving for the whole wait. Many
+  quick updates in a row on slow Windows disks no longer fail the last one
+  with "lock still held".
+
+## [3.12.11] — 2026-12-02
+
+### Upgrade notes
+
+- **The lean-ctx line in an existing `CLAUDE.md` or agent rules file changes
+  on the next `lean-ctx init` or setup refresh (#2284).** Installs set up
+  earlier keep the previous wording, which still calls shell output lossless,
+  until then.
+
+### Fixed
+
+- **Reading the full copy that a shortened shell output points to returns it
+  whole (#2284).** A `[lean-ctx: full original at …]` marker said to `cat` the
+  copy, yet the proxy shortened that `cat` again, so the full output could not
+  be recovered without MCP. A plain `cat`, `type` or `Get-Content` of files in
+  lean-ctx's own copy folder now passes through unshortened; pipes, redirects
+  and other files are shaped as before. The marker, `ctx_shell` and the
+  Claude Code rule line now say the copy is read with `cat` or a file-read
+  tool, and no longer claim that shell output stays lossless.
+
+- **The output firewall no longer asks to re-run a command whose output it
+  archived (#2285).** Its guidance told the agent to narrow the command and run
+  it again, while the lean-ctx skill says to query the archive instead. It now
+  starts with "Query it, do not re-run the command", offers the matching
+  `ctx_expand` slices (`json_path`/`json_keys` for JSON, `search`/`head`/line
+  range otherwise) and keeps narrowing at the source as advice for the next
+  command. Both copies of the skill say the same.
+
+## [3.12.10] — 2026-12-01
+
+### Upgrade notes
+
+- **`lean-ctx config validate` exits with 1 when the loader cannot read the
+  config (gh-2283).** A known key with a value the loader rejects made
+  lean-ctx run on defaults while `validate` reported success; it now names the
+  value and fails, so scripts that ran `validate` on such a config see exit
+  code 1.
+
+- **Vault links now belong to the Cloud and account they were made on.**
+  After connecting to another Cloud, or to another account on the
+  same Cloud, this computer no longer shows, syncs, uploads or reports
+  anything for the vaults of the previous one. Their links are removed at
+  the switch, like the rest of the previous team's local Cloud data since
+  3.12.8, and connecting back does not bring them back: link the repository
+  again with `lean-ctx cloud link <workspace>/<vault>`. Vault links recorded
+  by an earlier version carry no Cloud or account; they count as made on
+  the Cloud and account this computer last connected with, and are removed
+  when it connects to another one. If the computer was not connected when
+  it upgrades, they are removed at its next connect.
+
+### Security
+
+- **The shell gate follows a dangling symlink to the state it names.** A
+  `cd` or path through a link whose target does not exist yet (a link to
+  `~/.config` on a machine without one, or to a directory inside lean-ctx's
+  state not created yet) was judged at the link itself, so a git chain behind
+  such a `cd` could pass the state-tampering check. Links are now followed to
+  their target, up to 40 hops.
+
+- **`resources/read` no longer serves files outside the session's roots when
+  no project root is bound (GHSA-836r-2hg2-j56w).** A session without a project
+  root (the client started lean-ctx in a directory outside any project) skipped
+  the jail for `file://` resource reads, so `resources/read` returned any UTF-8
+  file up to 2 MiB, such as `/etc/hosts`. A resource read now passes the same
+  PathJail resolver as `ctx_read` and must lie inside the project root or an
+  `extra_roots` entry; without a project root only `extra_roots` are served,
+  and the refusal says how to bind a root. The resolved file, not a symlink
+  re-resolved later, is what is read. `ctx_heatmap action=cold` now walks the
+  jail-resolved `path` instead of the raw argument.
+
+- **An interpreter heredoc sent to ctx_shell now needs the same approval as
+  ctx_execute (GHSA-hqgc-cjh7-q3w4).** ctx_shell hands a heredoc for an
+  interpreter such as `python3` or `node` to ctx_execute. That hand-off skipped
+  the checks ctx_execute applies to its own calls: the session's rights profile
+  and, under `shell_security = "enforce"`, the per-language approval
+  (`execute_allowed_languages` or a prompt). It now applies both through one
+  shared check, and the approval prompt names the language. When the language
+  is not approved, the command is judged as a shell command instead and is
+  refused unless inline scripts are allowed. Commands that follow the heredoc
+  are checked against the shell allowlist before anything runs, not after the
+  heredoc has run. Heredocs into data readers such as `cat` are unchanged.
+
+### Added
+- **Opt-in compression when stdout is a file (gh-2275).** `lean-ctx -c` passes
+  output through verbatim when its stdout is a regular file, so a redirect
+  keeps its bytes. Some agent shell tools, such as Claude Code's Bash tool,
+  capture a command's output by writing it to a file, so they never got
+  compressed output. With `LEAN_CTX_COMPRESS_FILE_STDOUT=1` they get the same
+  output a pipe gets. The variable is documented only: setup does not set it.
+  Caution: with it set, *every* regular file on lean-ctx's stdout is
+  compressed, including a user's own `lean-ctx -c "git diff" > patch.diff`,
+  which then holds lossy output with markers. Set it only in the environment
+  of an agent's shell tool, never globally (shell profile). Only a redirect
+  inside the command string (`#1303`) stays verbatim either way.
+
+- **Background ctx_shell jobs as MCP Tasks (#1722).** A client that declares the
+  MCP Tasks extension (SEP-2663, `io.modelcontextprotocol/tasks`) now receives a
+  task instead of the launch acknowledgement when a ctx_shell call starts or
+  auto-detaches onto a background job. The task id is the `shell_*` job id plus its
+  run generation (`shell_…@g<N>`), so a rerun of the same command is a new task:
+  `tasks/get` reports `working` while the job runs and then returns, as its
+  result, the same tool result `ctx_shell(background_action="status")` returns —
+  a non-zero exit or a timeout (exit 124) completes with `isError: true`, a
+  cancelled job settles `cancelled`. `tasks/cancel` runs the
+  `background_action="cancel"` call through the same gates and kills the job.
+  Every `tasks/get` runs the status call under the caller's own rights; no
+  result is served from a cache. An
+  evicted job and an unknown task id are explicit `-32602` errors with
+  `errorCode` `background_job_not_found_or_expired` and `task_not_found`. The job
+  starts only after every gate of the ordinary call has passed. Clients that do
+  not declare the extension, and the `run_in_background` /
+  `background_action` polling API, are unchanged. Status changes are not pushed
+  (`notifications/tasks` has no delivery route in rmcp yet); clients poll
+  `tasks/get` at the advertised `pollIntervalMs`.
+
+- **Trace per change.** When an agent submits or verifies a Cloud task, LeanCTX on this machine pins the digest of the task receipt, keyed session refs, chain heads, delivery counts and the policy digests that permitted the context (`leanctx.cloud.task-evidence/v1`, sent with the receipts and under the same switches; only to a Cloud that announces `change_trace`). `lean-ctx task trace <n> --json` shows what was pinned and how to recompute the digest; `lean-ctx tasks update <n> --brief-digest sha256:…` records the digest of the session's brief. The contract also defines the decision → task → change link by ids and how a reader fetches and verifies the ECCP notes. Content stays on the machine (contract `docs/contracts/local-read-v1.md` §36).
+
+- **`lean-ctx cloud computer runner add|list|remove`: CI runners for GitHub and GitLab on LeanCTX computers.** `runner add --gitlab https://<host>` or `--github <owner/repo>` binds a runner to the existing LeanCTX computer of your team (`--team`, or the team this machine is connected to) or of your account (`--personal`); the computer keeps its role and price, and `remove` unbinds the runner while the computer stays. Both run only with `--yes`. The registration token is read after `--yes` from standard input (`--token-stdin`) or a hidden prompt, checked for the forge's shape, goes only to the Cloud over TLS in a body that is wiped after sending, and is never a flag, printed, logged or stored. `--json` prints the Local Read kinds `cloud.runners` and `cloud.runner.ack` (local-read-v1 §45); the new error code `step_up_required` asks the person to sign in again.
+
+- **`lean-ctx computer` runs on a LeanCTX cloud computer.** `lean-ctx
+  computer run` (started by `lean-ctx-computer.service` as the unprivileged
+  user `leanctx`, without capabilities) enrols the computer once with its
+  single-use enrolment token, reports a meter tick every minute (with
+  `active` while someone with access has a session or a job running, so the
+  idle stop waits), reports the SSH host key fingerprints once, and fetches
+  the SSH keys granted for the computer. `lean-ctx computer sync-users`
+  (root, `lean-ctx-computer-users.service`, started when the grants change)
+  turns them into `lc-…` Unix users in group `lc-users` without sudo; a
+  revoked user is locked and logged out, never deleted, and a user it did
+  not create is never touched. `lean-ctx computer diag` is the fixed
+  diagnostic menu (`status`, `help`) for SSH logins. The tokens reach the
+  agent only as systemd credentials and never appear in arguments, logs or
+  output. The cloud computer itself is not available yet.
+
+- **Hotspots and a refactor plan.** `lean-ctx hotspots` lists the files that change most, are changed by merges, get reverted and are large, with a refactor plan per file (`--json`: Local Read kind `hotspots.report`, `GET /v1/local/hotspots`). The report format `hotspots-v1` is also read from Weave's `.leanctx/hotspots.json`. `ctx_read` and `ctx_compose` end with a short `--- Hotspot ---` hint when they show a hotspot file.
+
+- A team post that could not reach the Cloud can be sent again; one that arrived is not sent twice.
+
+### Changed
+- **The CLI and the MCP server name the same project (#1315).** Both now
+  resolve the project of a directory one way: the nearest git root, else the
+  outermost directory with a project marker (`Cargo.toml`, `package.json`, …),
+  never a broad root such as `~`, as a canonical path. So `lean-ctx tasks` and
+  `ctx_tasks` open one local task store. Two layouts move to a new store key:
+  a project without `.git`, where the CLI used the bare working directory, and
+  a git repository inside an outer marker directory, where the MCP server used
+  the outer directory. Tasks kept under the old key stay on disk but are no
+  longer listed. Symlinked checkouts already shared one store.
+
+- **The rewrite hook reads `cat <file> | head` and `tail` from the cache
+  (gh-2277).** `cat F | head -n N`, `cat F | tail -n N` and `cat F | tail -n +N`
+  (also `-N`, `-nN`, or no count) now become the same `lean-ctx read F -m
+  lines:…` range as `head -n N F`, also behind one leading `cd <dir> &&` or
+  `cd <dir>;`, which stays in front of the read. Anything else keeps its
+  current handling: a second file or operand, byte counts, `-v`, follow, a
+  second pipe or anything after the sink, redirects, `$`, backticks, globs, a
+  second `cd`, `cd -`, `cd ~` or a `..` component in the directory or file.
+  `cd <dir> && <command>` and `sed -n N,Mp <file>` were already rewritten.
+  `head -n N a b` (two files) no longer becomes a read of `b` alone; it keeps
+  native `head`.
+
+- **CLI and tool messages say "the Cloud" instead of the product name.**
+  Errors, status lines, help texts and tool descriptions of `lean-ctx cloud`,
+  `lean-ctx tasks`, `lean-ctx docs`, `lean-ctx run` and the MCP tools now name
+  the service as "the Cloud" (for example "Not connected to the Cloud.",
+  "Cloud tasks (2):" or "The Cloud asks to try again later"). Scripts that match
+  the old wording in these messages need the new text; error codes and JSON
+  field names are unchanged.
+
+### Fixed
+- **Hybrid and dense `ctx_semantic_search` keep working after the first query
+  (gh-2282).** After the first search the resident index is shrunk to snippets,
+  and the cold-start guard counted every snippet as a pending embedding, so the
+  next hybrid search fell back to BM25 and dense reported "not built". The
+  embedding model loaded into an MCP server is also no longer counted against
+  its memory cap, which held a 512 MB server at hard pressure and refused every
+  later semantic search.
+- **The config reference matches the code (gh-2283).** `response_verbosity`
+  documents `full` and `headers_only`; the values `normal`, `compact` and
+  `minimal` from older docs still load instead of dropping the whole config to
+  defaults. The documented defaults of `auto_capture`, `journal_enabled`,
+  `memory_cleanup`, `shell_allowlist` and `graph_index_max_files` are the ones
+  the code uses, and `config-keys.md` lists every key the loader accepts.
+- **On Windows, `ctx_impact` and `ctx_graph` resolve Rust modules (gh-2269).**
+  The graph index keys files with `\`, and the resolver found no crate root,
+  so every file showed unknown dependents.
+- **The team stop shows right after `cloud connect` (#1314).** `cloud status`
+  showed `team_stop: null` until the daemon's next pass, and a daemon the app
+  supervises, or one in an isolated instance, is not restarted by the connect,
+  so its Cloud scheduler and bus relay never started. The connect now reads
+  the team stop once, and a daemon that started before the connect starts its
+  scheduler and relay as soon as the machine is connected.
+- **A runtime install that fails says why in plain words.** An expired
+  channel catalog is reported as such instead of as a manifest error, and
+  `lean-ctx setup runtime` with wrong arguments names the install commands.
+  Since 3.12.8 the runtime is installed at connect without a question, and a
+  failed install is tried again at the next connect.
+
+- **A `cwd` or `cd` in one ctx_shell call no longer moves every agent sharing
+  the connection (#2262).** Claude Code subagents share one MCP connection, and
+  ctx_shell stored the `cwd` argument and any leading `cd` on the session: one
+  agent's worktree `cwd` then changed where the other agents' commands ran and
+  what their relative ctx_read and ctx_patch paths named, so a path that worked
+  a moment earlier came back doubled. Both now apply to that call only; a call
+  without `cwd` runs in the session's start directory. A relative path in
+  ctx_read, ctx_patch and the other path tools always names the file under the
+  project root, so a read and an edit of one path reach one file, and an edit of
+  a missing path names the file ctx_read would read in its place. Changed
+  contract: a caller that relied on a remembered directory passes `cwd` on each
+  ctx_shell call, and reaches another checkout by absolute path or by its path
+  relative to the project root.
+
+- **`ctx_impact` uses the Rust module resolution of `graph impact` (gh-2269).**
+  `ctx_impact build` and `update` write the same structurally resolved Rust
+  `imports` and `module` edges as `ctx_graph build`, so `ctx_graph impact`
+  gives the same answer for a `.rs` file whichever built the graph; files
+  outside every module tree keep the previous resolution. `update` re-resolves
+  every Rust file when a `.rs` file or `Cargo.toml` changed. `ctx_impact
+  analyze` says the dependents of an unresolved Rust file or crate root are
+  unknown, with the reason, instead of "No files depend on". A
+  `#[cfg_attr(…, path = "…")]` on a `mod` declaration adds its target as
+  another file of the module, next to the default or `#[path]` file.
+- **`ctx_graph` serves the graph `ctx_impact build` wrote.** With embeddings
+  enabled (the default build), `ctx_impact build` and `update` left the file
+  catalog empty, so `ctx_graph` treated the fresh graph as incomplete and
+  rebuilt its own index on the next call. Both now record every indexed file.
+
+- **`graph impact` resolves Rust module paths in a Cargo workspace (gh-2269).**
+  `use crate::/super::/self::`, workspace crate names (`-` → `_`, renamed
+  dependencies), `pub use` re-exports and globs, `mod` trees with `foo.rs` +
+  `foo/`, `#[path]`, test modules and fully qualified paths now point at the
+  file that defines the item; mentions in comments or strings add nothing.
+  `impact` on a `.rs` file lists direct and transitive dependents apart and
+  says "unknown" with a reason, never "No files depend", when the file is
+  outside every resolved module tree. `graph status` shows the last scan for
+  the SQLite backend too. Graphs are rebuilt once (index version bump).
+
+- **The shell gate no longer refuses `time -p` and assignments after `do`,
+  `then` or `else` (gh-2272).** `time -p ls ~ > /tmp/out.txt` and
+  `for d in ~; do n=$(ls $d); done` now pass like their plain forms. `stat` and
+  `lsof` count as metadata listers, and a pipe filter given only options
+  (`| wc -l`, `| head -n 5`, `| sort | uniq -c`) no longer counts as a reader of
+  the names reaching it. Reads of lean-ctx's records stay refused, including
+  `wc --files0-from=-` on a pipe.
+
+- **`cd <repo> && git …` is no longer refused when run from the home
+  directory (gh-2276).** A line that starts with a literal `cd <dir>`
+  followed by `&&` and git commands only now places those git commands in
+  `<dir>`, like an absolute `git -C <dir>` does. The directory must be
+  absolute, `~`, `~/…`, `./…` or `../…`, with no variable, glob or quote.
+  A `cd` into lean-ctx's state still leaves git read-only, and a `cd` to an
+  ancestor of the state (such as `cd ~`) still refuses work-tree writes.
+  Any other form (`;`, `||`, a subshell, `cd $DIR`, a second `cd`) keeps the
+  earlier judgment. After a `cd` the gate cannot follow, git may now only
+  read unless an absolute `-C` places it. `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and `GIT_COMMON_DIR` (as a
+  prefix, behind `env`, or exported earlier on the line) and
+  `core.worktree` (from `-c`, `--config-env` or `git config`) are now
+  judged like `--git-dir` and `--work-tree`. A value set at run time is
+  judged conservatively. `cd link/../dir` is also followed through the
+  symlink, the way bash falls back to it. When git is placed (by `-C`, such
+  a `cd`, or the run directory) in a directory that is not a repository
+  itself, the gate now judges the repository git discovers above it: under
+  a dotfiles checkout of the home directory, `git -C ~/notes checkout .`
+  counts as working above lean-ctx's state and is refused, while a
+  directory inside a real project repository is unaffected.
+  Only the top-level command line is placed by its `cd`. A script that git
+  or a shell runs on its own (`git submodule foreach`, `git rebase --exec`,
+  `git bisect run`, a `sh -c` or `bash -c` body, the inner command of
+  `lean-ctx -c`) runs where git puts it, so it keeps the earlier,
+  conservative judgment. Git configuration given through the environment
+  (`GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`,
+  `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+  `GIT_CONFIG`) stays refused in every form, and so do the `-c` and
+  `git config` keys that run a command or read another file (`alias.*`,
+  `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `include.path`,
+  `includeIf.*`).
+
+- **Ordinary git on a user repository is no longer refused as a change to
+  lean-ctx's state (gh-2276).** An absolute `git -C <repo>` places the
+  repository, so the run directory no longer counts. In a repository above
+  lean-ctx's state (such as `$HOME`), `fetch`, `commit`, `push`, `branch`,
+  `tag`, `remote` and `worktree` now run. Inside the state git still only
+  reads, work-tree writes above it stay refused, and no writing git command
+  may name a path inside it (`clone`/`worktree add` into the state were not
+  checked before). The refusal now names the built-in rule and says that
+  `lean-ctx allow` cannot lift it, instead of printing `<dir>/(run directory)`.
+
+- **A ctx_shell call no longer holds its handler for the whole command when
+  the session is busy, and a cancelled call stops its command (#2279).** When
+  the session lock was held by another reader, ctx_shell ran the command on a
+  separate path without the 90-second foreground cap and without the request's
+  cancellation: under concurrent load a long command kept its handler for the
+  full command timeout, long after the host had given up on the call. Such a
+  call now runs on the normal path. A call the client cancels no longer leaves
+  its command running unobserved: when no other call shares the job, the
+  command and its process group are stopped. `lean-ctx doctor` now also lists
+  handler threads that keep running after their request stopped waiting for
+  them, with their count and how long the oldest has been abandoned.
+
+- **`lean-ctx setup` and `proxy enable` no longer reroute a custom Anthropic
+  gateway that is exported in the shell (#2280).** The guard that keeps a
+  custom endpoint only read `ANTHROPIC_BASE_URL` from Claude Code's
+  `settings.json`. A gateway exported in `.zshenv` or a shell rc was missed:
+  setup wrote the proxy redirect over it, the proxy forwarded to its default
+  upstream, and the gateway's key came back from api.anthropic.com as
+  `401 invalid x-api-key`. Setup now treats a foreign `ANTHROPIC_BASE_URL` in
+  its environment like one in `settings.json`: it leaves Claude Code's settings
+  and the shell block's Anthropic line alone and says why. `--force` still
+  routes through the proxy, and then forwards to that gateway.
+
+- **Maintenance passes and other locked jobs are no longer silently skipped
+  when another process starts at the same moment.** A file lock was released by
+  closing its file, but a program that another thread was starting still held a
+  copy of that file until it ran, so the lock stayed taken for that moment. A
+  receipt-store retention pass, knowledge cleanup, archive registration, the
+  emspace index refresh, a telemetry send or a context-ledger update that came
+  next then saw the lock as busy and skipped its work or reported "busy". Every
+  such lock is now released explicitly when its holder finishes, also when it
+  fails or unwinds.
+
+- **Commands after an interpreter heredoc keep ctx_shell's foreground limits.**
+  When ctx_shell hands an interpreter heredoc to ctx_execute and then runs the
+  commands that follow it, those commands now detach to a pollable background
+  job at the foreground cap (90 s by default, `LEAN_CTX_SHELL_FG_CAP_MS`) and
+  stop holding the call when the client cancels it, as every other ctx_shell
+  command does. Before, a long command there held the call until the host
+  aborted it and its output was lost.
+
+- **An absolute `ctx_read` or `ctx_search` path into a package cache no longer
+  moves the session's project root.** Reading a PlatformIO framework file under
+  `~/.platformio/packages` re-rooted a session to that package, whose own
+  project markers made it look like a project, so later relative paths such as
+  `src/config.h` resolved inside the package instead of the project (the #2262
+  leak, reached through read/search instead of `ctx_shell`). A path inside a
+  language or package cache now never moves the session, `~/.platformio/packages`
+  is admitted read-only like the other caches, and `platformio.ini` marks a
+  project root.
+
+- **Pairing proposes the computer's own name (rc4-1).** On macOS,
+  `lean-ctx cloud connect` without `--label` now proposes the computer name
+  shown in System Settings (e.g. "Alex's MacBook Air") on the approval page,
+  not the network host name ("Alex-MacBook-Air.local"). If that name cannot be
+  read, the host name is used as before. The proposed name keeps only
+  printable characters, has no spaces at either end and is at most 64
+  characters long. Other systems are unchanged.
+
+## [3.12.9] — 2026-11-30
+
+### Upgrade notes
+
+- **Library crates for the new `cloud status` member.** `lean-ctx-protocol` 0.10.0
+  adds `user` to `CloudCliStatusV1` (a new public field, so code that builds the
+  struct itself adds `user: None`). `lean-ctx-ocla` 10.0.0, `lean-ctx-workgraph`
+  0.6.0 and `lean-ctx-tasks` 0.5.0 follow because they depend on it.
+
+### Added
+- **`cloud status --json` names the linked account (rc3-9).** A new `user: {email}`
+  member carries the sign-in address the Cloud's instance card names, so LeanCTX Code
+  shows "Signed in as …" without asking the Cloud again. It is read from the account
+  record the engine keeps and is absent when not connected or when the Cloud does not
+  name it.
+
+### Fixed
+- **Chat posts, task proposals and pickup work on machines enrolled with 1.x (rc4-82).**
+  Such a machine stores its instance id as `inst_<32 hex>`, while LeanCTX Cloud checks
+  person signatures against the dashed UUID, so it refused every chat post, task
+  proposal and pickup turn-on. Chat, pickup, `cloud worker on` and task proposals now
+  sign and check the canonical id.
+- **The Local Read status carries the team stop (rc4-87).** The status document now
+  includes the kept `team_stop`, `role` and `org_slug` exactly as `cloud status --json`
+  does, so LeanCTX Code shows its stop banner from the read it already makes.
+- **No setup tip for callers that did not name themselves (rc7-13).** The once-per-session
+  "run `lean-ctx setup`" tip was appended to tool results for callers without an MCP
+  client name, and LeanCTX Code showed it as a file in its file tree. The tip and the
+  rules slot now wait for an agent host that names itself in `initialize`.
+- **Advisory RUSTSEC-2026-0620 is ignored with a reason.** The affected curve25519-dalek
+  AVX-512 backend is compiled only on nightly with an explicit backend setting, which
+  the engine never uses.
+
+## [3.12.8] — 2026-11-27
+
+### Upgrade notes
+- **Usage metrics are on by default after `lean-ctx cloud connect`.** Connect no longer asks; it confirms the metrics only when nobody has decided yet. An off chosen in Settings, by a team policy, by a project setting, or after access ended or was revoked stays off. To switch them off: `lean-ctx config set cloud.metrics_upload false`, or Settings in the app. What is sent: `docs/guides/cloud-engine-metrics.md`.
+- **The Intelligence runtime is installed at connect and setup without a question**, also without a terminal (`setup --non-interactive`, `onboard`). A failed install is reported and never fails connect or setup; `setup runtime deactivate` stays off, and update refreshes do not install.
+- **Local LeanCTX Cloud data now belongs to one server and team.** It is stamped at connect; connecting this computer to another team or server removes the previous team's local Cloud data and the knowledge pulled from it before anything reads them. Local Cloud data from before 3.12.8 is kept by the connection it was created under; at the next connect to another team it is removed. `lean-ctx cloud disconnect` always removes the knowledge pulled from LeanCTX Cloud, also with `--keep-local`, and also from folders deleted since. A damaged local knowledge store never locks Cloud out for good: Cloud stays off until it is removed, and `lean-ctx cloud disconnect` still cleans every other folder and names the damaged file.
+
+### Added
+- **Seamit answers in `ctx_search`.** When `LEANCTX_SEAMIT_CMD` names the Seamit answer program (an absolute path to an executable file that only you can change, in folders only you or the system can change), `ctx_search` shows its answer below the search result, marked as data from Seamit. The program gets the search on stdin, a cleared environment (only `PATH` with its absolute entries, `HOME`, `USER`, `LANG`, `LC_ALL`, `TMPDIR`) and 300 ms; an answer that is late, larger than 2 KB or not a `seamit.answer/1` answer is left out, and the search result is unchanged. Without the variable nothing runs. On Windows the answer is off for now: no program runs there. If you also use the Seamit hook, run `seamit hook print --embedded-in lean-ctx` once after installing this version so the answer is not shown twice; with an older version the hook still needs the search tools. Why an answer was skipped is in the debug log.
+
+- **Each computer tells the Cloud whether it shares metrics.** When the Cloud supports it, a computer now says on every connect whether metrics sharing is on (`cloud.metrics_upload`, off after connecting without sharing). The web can then show "sharing is off" for that computer instead of guessing from missing numbers. A change to the setting is sent within a few seconds while the computer is connected. With an older Cloud nothing changes.
+
+- **Rules can be replaced or withdrawn from LeanCTX Code.** A rule your team keeps in your Cloud can now be replaced by a new one or withdrawn with a short reason, right from the app.
+- **Sending a rule to agents can check that it has not changed.** When the app passes the version you saw and someone changed the rule since, you are asked to open it again before sending.
+
+- Team chat posts and person posts to a vault are now sent from the LeanCTX Code app, which signs them on your device. Posting them from the terminal tells you to use the app instead.
+- Only the LeanCTX Code app can link its chat key when connecting a computer, so no other program can sign team messages for you. A program that points lean-ctx at folders of its own is refused as well.
+- On a computer that is already connected, LeanCTX Code can now pair its chat key without connecting again; the connection and its shared projects stay as they are.
+- `lean-ctx cloud connect` now refuses an option it does not know instead of starting a connect.
+- A team post that could not reach LeanCTX Cloud can be sent again; one that arrived is not sent twice.
+
+- **How much of this month's usage is used.** The app can now show the
+  share of this month's usage that is used, as a whole percent, when the
+  service reports it.
+
+- **`lean-ctx cloud worker status --json`.** Prints the worker-mode state (`not_opted_in`, `stopped`, `paused`, `active`), whether it is paused on this computer, and the opt-in as LeanCTX Cloud returned it, including the ids of the vaults whose tasks agents may pick up, so the app limits automatic pickup to them.
+
+- **LeanCTX Code pairs its opt-in key with the other app keys (rc4-16).**
+  `lean-ctx cloud connect --json --app-keys -` now takes `optin_key` beside
+  `chat_key` and `task_key`. The key's bind is checked before anything is
+  sent, travels on the same pairing the person approves in the browser, and
+  is kept as taken once the Cloud accepts it, so task pickup can be turned on
+  from LeanCTX Code. A refused, already bound or removed opt-in key keeps its
+  own reason (`optin_key_invalid`, `optin_key_bound`, `optin_key_cleared`).
+
+- **LeanCTX Code can turn task pickup on and off for this computer (rc4-16).**
+  Three app-only Local Service routes (`cloud.pickup`, `cloud.pickup.set`,
+  `cloud.pickup.key`) report the state and daily budget, stop task pickup, and
+  turn it on with a request the app signs with its own opt-in key; the engine
+  checks that signature and forwards it unchanged. A first turn-on proposes
+  3 tasks and 1M tokens a day with no cost limit, for the person's own vaults;
+  a stop or a pause by the person is never turned on again. `lean-ctx cloud
+  worker on --json` forwards the same signed request, and `cloud worker status
+  --json` advertises it with `capabilities.worker_on` once the key is bound.
+
+- **`lean-ctx cloud unlink`: stop sharing a project folder.** It removes the folder's link to its vault on this machine and keeps everything stored locally: knowledge, tasks and the files in the folder stay as they are, and the vault in the cloud is not changed. Notes queued for the vault from this folder are dropped, and nothing from the folder is shared again, also not through another checkout of the same repository, until you run `lean-ctx cloud link` in it. It works while this machine is disconnected, running it twice changes nothing, and `--json` prints the Local Read kind `cloud.unlink` (local-read-v1 §20a).
+
+### Changed
+- **A `ctx_shell` `cwd` or `cd` applies to that call only, and relative
+  `ctx_read`/`ctx_patch` paths always name the project root (#2262).** Claude
+  Code subagents share one MCP connection, so one agent's `cwd` (an
+  EnterWorktree worktree, say) used to move where the next agent's shell ran
+  and what its relative paths named, and a path that worked a moment earlier
+  came back doubled. Now neither the `cwd` argument nor a `cd` inside the
+  command is remembered: a call without `cwd` runs in the session's start
+  directory, a session without a project root learns it from its start
+  directory, never from one call's `cwd`, and a read and an edit of one
+  relative path reach one file; an edit of a missing path names the file
+  `ctx_read` would read in its place.
+  **Breaking for worktree users:** this reverses the #707 preference for the
+  active worktree and the 3.12.7 entry "`ctx_read` and `ctx_patch` say which
+  base a relative path used": the `[lean-ctx: path base moved: …]` line and
+  the doubled-path resolution are gone, because the base no longer moves. A
+  caller that relied on a remembered directory passes `cwd` on each
+  `ctx_shell` call. In a git worktree, pass absolute paths; `ctx_shell` notes
+  once when a `cwd` lies in another checkout. To make the worktree itself the
+  project root, start the agent in it or pin it with `LEAN_CTX_PROJECT_ROOT`.
+
+- **macOS Login Items show LeanCTX, not "sandbox-exec" (rc2-2).** The daemon,
+  proxy and auto-update LaunchAgents start the lean-ctx binary directly and
+  name the LeanCTX app (`AssociatedBundleIdentifiers`); each process still puts
+  itself under the deny-`~/Documents` seatbelt (#356) at start-up. Existing
+  plists are rewritten on the next update or `daemon`/`proxy` install.
+
+- **`LEAN_CTX_AGENT_ROLE` names an agent on the bus; it no longer narrows its permissions.** A host that wants a narrower permission role for an agent sets `LEAN_CTX_ROLE`. LeanCTX's own background presence is no longer shown as a team agent or a worker.
+
+- **Connect and setup without questions, plain output.** No step counter, the computer name as the default label, terminal links where the terminal supports them, and a short closing line when no project is linked. `cloud connect --json` reports the runtime install as a `runtime` member of `connected`. Runtime errors name their cause: expired channel catalog, channel mismatch, package manifest, or platform not available yet. `setup runtime install` without flags installs from the signed channel; usage errors list the valid forms. Uninstall leftovers are printed as plain lines, and the summary no longer claims a full removal when something remains.
+
+- **A refusal with code `invalid_field` now keeps its code.** The engine
+  reports such a 400 as `Server { status: 400, code: "invalid_field" }`
+  instead of `unknown`, so its `event_code` is now `invalid_field` on every
+  route that answers it, not only in pairing.
+- **`lean-ctx-protocol` names the error code `CloudErrorCode::InvalidField`
+  (wire `invalid_field`, 400).** On the wire this is additive: a code the
+  engine does not know still decodes as `Unknown`. `CloudErrorCode` is not
+  `#[non_exhaustive]`, so Rust code that matches it without a wildcard arm
+  needs one more arm.
+
+- **The keys of LeanCTX Code are paired only as announced and signed.**
+  When LeanCTX Code pairs its keys with a computer, lean-ctx now names
+  those keys when the pairing starts and signs them with the computer's
+  own key when it finishes. The service accepts only the named and signed
+  keys, so no other key can be slipped into the pairing. If the service
+  cannot pair the keys yet, nothing is paired and lean-ctx says so before
+  you approve anything. If the service refuses the keys, the connect ends
+  with "Pairing failed, please start connecting again." An enrollment
+  token no longer pairs the chat key; connect from LeanCTX Code for that.
+
+### Fixed
+- **`lean-ctx doctor --json` explains what to do (rc4-220).** A finding about
+  Claude sign-in or bridge versions now carries an `advice` object (id, title,
+  severity, a one-sentence detail, and named fixes with what each changes and
+  its commands), so LeanCTX Code shows it instead of raw terminal text; other
+  entries keep their four fields, and the text output prints the same advice
+  under the check. The Cursor extension is versioned on its own and is shown,
+  never reported as out of date.
+
+- **Readable task lists on request.** `lean-ctx cloud tasks list` and `show` take `--plain` to print task texts without the data markers; without it the texts stay marked as data, so agents never read a task as an instruction. `lean-ctx cloud stop --help` now explains stopping, releasing and checking a team stop on its own page, and the release message no longer claims a two-factor step.
+
+- **Your team chat messages are never sent unsigned.** The service accepts
+  a message you write to a team chat only with your signature, which tells
+  it apart from your agents' messages. LeanCTX now prepares that signature,
+  but no computer can sign such a message yet. Until it can, the message
+  stays queued and is not sent.
+
+- **Homebrew installs LeanCTX without Command Line Tools.** The tap formula
+  already downloaded the signed release binary, but it had no bottle, so
+  Homebrew handled it as a source build and stopped on macOS until current
+  Command Line Tools were installed. Each release now attaches one bottle per
+  platform, repacked from the verified release archives, and the formula lists
+  them: `brew install lean-ctx` pours the prebuilt binary on macOS Monterey and
+  later (Apple silicon and Intel) and on Linux. The `onnxruntime` dependency
+  still comes from Homebrew's own bottles.
+
+- Task messages in Messages now read as plain sentences such as "Task #3 is open and can be claimed." instead of showing tool commands; agents still get the exact next step.
+
+- **The name typed for a computer on the approval page is now its name
+  (rc4-1).** `lean-ctx cloud connect` kept the name it sent (the `--label` or
+  the host name) even when the person changed it in the browser. When the Cloud
+  returns the chosen name on connect, that name is stored and shown everywhere
+  the computer's name appears (status, team chat, agent presence, worker
+  names). The name must be 1-64 characters of printable text without spaces at
+  either end; any other value is ignored and the sent name stays. A Cloud that
+  does not return it keeps today's behaviour.
+
+- **Task tools explain what they need.** `ctx_tasks` marks `summary` as required for `update` and `submit` in its tool description, and a missing summary says what to send with an example. A refused piece of evidence quotes it and says in plain words what the reference should be (a `fact` is the id of a fact saved with `ctx_knowledge`, not a sentence; a sentence goes into the summary). A refused `file_anchor` says why (no such file in the project folder, a path outside it, or a private file) instead of internal reason codes; `README.md` at the project root is a valid anchor.
+
+- `lean-ctx cloud` now names device counts the way the web does: "hosts registered 2 of 3" and "hosts connected at once 1 of 2", with how to free one when a count is full, and `cloud disconnect` says what a revoke frees (the connection at once; on Personal the registration after 7 days unless the slot is recovered).
+
+- **Team rules sent to agents now reach every agent in the project, not only
+  sessions started from the LeanCTX Code app (rc4-69).** Each
+  `lean-ctx cloud sync` (and the scheduled sync) lists the project's
+  decisions and keeps exactly those that are active and marked as sent to
+  agents, with the text that was sent; a rule changed after sending is left
+  out until it is sent again, and the rules are removed when access to the
+  project ends. Any MCP agent linked to the project, such as Claude Code in a
+  terminal, then sees them at the start of its session (up to five, ordered by
+  id, with the count of the rest) and can recall them with ctx_knowledge. The
+  text comes from your team: it is marked as a team rule, kept short and
+  delivered as data, never as system instructions. `lean-ctx cloud decisions`
+  now names `list --json` in its usage text.
+
+- **Agents show only where they work.** A machine whose bus follows several vaults showed every one of its workers in each of those vaults; now a worker appears only in the vaults its agents work in, and its changes reach only those.
+
+- **Sharing from the app explains clearly when the Cloud does not offer
+  browser confirmation yet.** `lean-ctx cloud connect --share --json` then ends
+  its `share` event with the reason "This Cloud does not offer the confirmation
+  in the browser yet. Try again after its next update." instead of a raw field
+  error. Every other refusal is reported as before.
+
+- **Sharing a project whose vault your role may not create says who can.** `lean-ctx cloud connect` now says that your role or your team's plan does not allow creating the vault, that a team owner, admin or maintainer can, and that `lean-ctx cloud link <workspace>/<vault>` links an existing one, instead of a bare refusal. The team-stop notice says the team's cloud requests, landings and running Code sessions are held until the stop is released.
+
+- **A vault's chat reaches this computer with no agent running.** The bus relay subscribed only to vaults that had an active local agent in one of their folders, so a person who opened a vault's chat without an agent never received a message there. It now subscribes to every linked vault (at most 64); presence and workers are still announced only for running agents.
+
+- **`lean-ctx update` names a full disk as such, not as a bad signature.** When the temp directory was full or over quota, the extra check with an installed `cosign` could not write its files and the update reported `cosign release signature verification failed: Disk quota exceeded`, which read like a tampered release. The update still refuses to install, but now says `could not run the cosign release signature check: <error>. Free disk space or set TMPDIR to a directory with room, then retry`; a rejection from cosign itself is still reported as a failed signature.
+- **Governor: native Grep results are shaped (R6).** Under the Claude
+  Code governor, `hook rewrite-enforce` is security only and never rewrites a
+  Grep, and `hook govern` neither matched nor handled Grep, so no Grep result
+  was ever compressed (Seamit bench: 63 Grep calls in one session). Grep now
+  reaches `hook govern`, and a large `content` result comes in ripgrep's
+  `--heading` layout (each path once, then its `N:`/`N-` lines), strictly
+  lossless. A governor install writes `[governor] r6 = "on"`;
+  `LEAN_CTX_GOVERNOR_R6=shadow|off` overrides it.
+
+- **`lean-ctx cockpit install` no longer aborts the archive download after two minutes** (#2270). The archive gets its own 30-minute transfer limit; the manifest and signature keep two minutes. A failed download is reported as such, with a retry hint and `lean-ctx cockpit install --from <bundle>` as an offline alternative, instead of "not installed".
+- **Homebrew on macOS pours a bottle instead of building from source.** Without a bottle, `brew install lean-ctx` took the build-from-source path and stopped on outdated Command Line Tools before installing the prebuilt binary. Releases now attach deterministic arm64 and x86_64 bottles, verified against the release checksums.
+- **Only agents in checkouts linked to a LeanCTX Cloud vault are announced and registered.** Agents in unlinked checkouts no longer appear in presence, registrations or subscriptions; the local relay report still names them, with the reason that their checkout is not linked to a vault.
+- **Release evidence:** the pinned digest of the release workflow is refreshed and now checked on every merge request.
+
+- **A task a person proposes in LeanCTX Code now shows as theirs (rc4-67).**
+  The app sent the proposal as an agent's, so the team saw "from an agent".
+  LeanCTX Code now signs the proposal with its own task key, kept in the
+  Keychain and set up when you pair this computer, without asking for Touch
+  ID each time. The project then records the task as proposed by the person
+  this computer is linked to. Nothing in the request names anyone, agents
+  keep proposing as agents, and a proposal without that signature is still
+  recorded as an agent's. A task's `created_by` also says `own` when the
+  project tells whether the creator is the person this computer is linked to.
+
+## [3.12.7] — 2026-11-22
+
+### Upgrade notes
+
+- **Managed configuration (MDM):** the keys are now `cloud.url`, `cloud.org`, `cloud.require`,
+  `cloud.root_key` (and `cloud.idp_hint`); a profile that still uses the previous key names is
+  refused as a whole and must be updated.
+
+### Added
+
+- **Record team decisions in LeanCTX Cloud from LeanCTX Code.** The local read kind `decisions.create` (and `lean-ctx cloud decisions create --json --decision '<JSON>' [--project-root P]`) records a decision through the connected engine, which acts as the person it is linked to, with that person's role and plan; a project linked to a vault records it in that vault, otherwise it is the team's. LeanCTX Cloud's recorded decision is the answer; a taken id answers `conflict`, a refused field `invalid_argument`. The app still holds no Cloud token.
+
+- **Cloud decisions for the app.** `lean-ctx cloud decisions list --json --project-root P` (and the local read kind `decisions.list`, `GET /v1/local/cloud/decisions`) lists the decisions of the project's LeanCTX Cloud vault, next to the repo's own `.leanctx/decisions` records.
+
+- **Plan lease refresh.** `lean-ctx cloud lease refresh --json` (and the local read kind `cloud.lease.refresh`, `POST /v1/local/cloud/lease/refresh`) renews this computer's plan lease with LeanCTX Cloud right away, so a new plan applies without waiting for the next scheduled renewal. The engine only renews its signed lease; it holds no payment keys and contacts no payment provider.
+
+- **Model credit in LeanCTX Code.** The local read kind `cloud.billing.credit` (and `lean-ctx cloud billing credit --json`) reads the team's model credit for the month from LeanCTX Cloud through the connected engine, as the person it is linked to (an owner or admin): agent-hours used, left and in total, the reset date, the soft or hard state, the credit pack on sale and whether this person may buy it (`manage_billing`: an owner of a team not billed through a company). Only these fields reach the app; buying more happens on the Cloud's billing page in the browser and the engine never talks to Stripe. A Cloud without the engine route answers `unavailable`, so the app opens billing in the browser.
+
+- **Team billing links in LeanCTX Code.** The local read kinds `cloud.billing.checkout` and `cloud.billing.portal` (and `lean-ctx cloud billing checkout|portal --json`) ask LeanCTX Cloud for the team's Stripe checkout or billing portal link through the connected engine, which acts as the person it is linked to (an owner or admin, with that person's two-factor rule). Only a link on Stripe's checkout or billing host reaches the app; the engine never talks to Stripe and the app still holds no Cloud token. Refusals answer `conflict` (already subscribed), `not_found` (no subscription yet), `forbidden` (billed through the company, two-factor or SSO needed in the browser, not an owner or admin) or `unavailable`.
+
+- **Team chat in LeanCTX Code.** The local read kinds `chat.channels`, `chat.messages`, `chat.replies`, `chat.post`, `chat.read`, `chat.dm` and `chat.mentions` (and `lean-ctx cloud chat <verb> --json`) reach the team chat through the connected engine, which acts as the person it is linked to, with that person's membership, plan and limits. LeanCTX Cloud's reasons (`plan_required`, `invalid_state`, `invalid_field`, `forbidden`, `not_found`, `rate_limited`) reach the app unchanged, with the HTTP status of each on the local socket; a machine the Cloud no longer accepts is `forbidden` with what to do. The app still holds no Cloud token.
+
+- **Release benchmark gate for agents (rel12 WP4).** A fixed ten-task agent
+  suite is scored from content-free session traces against a stored baseline;
+  a failed task or a drop of more than 5 percentage points in LeanCTX step
+  share, compose-first or median tokens saved refuses the release, and
+  missing or invalid traces fail closed. Until the first baseline is recorded
+  the gate runs on every release in report-only mode and does not block.
+
+- **LeanCTX knows when LeanCTX Code manages the machine (rel12 WP7).** The
+  free desktop app writes one documented marker file on every start
+  (`docs/contracts/app-presence-v1.md`) and never removes it; the
+  dashboard then answers `GET /api/app` and its start page shows a calm
+  "Managed in LeanCTX Code" state that points to the app instead of
+  install instructions.
+  A plain `lean-ctx doctor` on a terminal shows one constant hint about
+  LeanCTX Code at most once per minor version, in place of its Cockpit
+  line; never for `--json`, piped output, CI, a managed machine or with
+  `LEAN_CTX_NO_APP_HINT` set. Two content-free telemetry feature codes,
+  `app.code.detected` and `app.code_hint.shown`, are documented in the
+  telemetry data dictionary.
+
+- **Task receipts.** `lean-ctx task receipt <task> --json --session <id>…` (and the local read kind `task.receipt`) answers, per session of a board task, which context LeanCTX delivered to which agent under which policy, with the savings-ledger and audit-trail hashes a third person can verify. Content-free, deterministic and free for everyone (contract `docs/contracts/task-receipt-v1.md`).
+
+- **Remote MCP clients connect with OAuth 2.1 instead of a static token (ux16).**
+  `lean-ctx serve --oauth` (and `--oauth-issuer https://<public host>` off loopback)
+  serves the MCP authorization flow: protected resource metadata (RFC 9728) in the
+  `WWW-Authenticate` of a 401, authorization server metadata (RFC 8414), dynamic
+  registration of public clients (RFC 7591), the authorization code flow with PKCE S256
+  only, the `iss` response parameter (RFC 9207) and revocation (RFC 7009). The owner
+  approves each client on a consent page with the instance token, which never reaches the
+  client. Access tokens live one hour, refresh tokens rotate, and a replayed code or refresh
+  token revokes the whole grant. Tokens and the instance-token fingerprint are stored only
+  as HMAC-SHA256 under a per-install secret (`oauth-secret.key`); the secret and the store
+  are owner-only files (0600 on Linux and macOS, a current-user-only ACL on Windows), and
+  losing the secret ends every grant. The secret is created exclusively, so two servers
+  starting at once share one; a secret that others can read or another user owns is
+  replaced, which ends every grant. HMAC comes from the `hmac` crate, and stored hashes
+  are compared in constant time. A client that fails five times in ten minutes at the
+  token endpoint or the consent page is locked out for 30 seconds, doubling with each
+  further failure up to 15 minutes (429 with `Retry-After`); the lockout refuses only
+  invalid attempts, so a valid refresh token, a valid code with its PKCE verifier or the
+  right instance token still succeeds, and the lockout table is bounded and kept in
+  memory only. `serve` warns when OAuth is bound to a non-loopback address
+  (it speaks plain HTTP, so TLS belongs in a reverse proxy in front) and when a public
+  issuer has no explicit `--auth-token`. An OAuth token reaches only the MCP endpoint (`/`
+  and `/mcp`) and the read-only discovery routes (health, manifest, capabilities, OpenAPI,
+  tool list, agent cards); every other route answers 403 and needs the instance token.
+  Changing an explicit `--auth-token` revokes every client and grant. Errors are redirected
+  only to clients the owner approved before. A grant renews while it is used and expires
+  after 30 days unused; the owner lists and revokes clients at `/v1/oauth/clients`.
+
+- **Decide and stop a vault's tasks from LeanCTX Code.** `lean-ctx tasks decide <n> --accept|--decline [--reason R]` and `lean-ctx tasks stop <n> --reason R` (also `cloud tasks decide|stop --json` and `POST /v1/local/tasks/{n}/decide|stop`) now work on a project linked to a LeanCTX Cloud vault: the connected engine calls LeanCTX Cloud, which acts as the person the machine is linked to, with that person's role and plan. A declined proposal answers `declined`, a reason longer than LeanCTX Cloud's 280 characters is cut, a task whose state does not allow it answers `conflict`, and a machine LeanCTX Cloud no longer accepts answers `forbidden` with how to reconnect. `capabilities` lists `decide` and `stop` under `cloud.tasks`. An agent never decides as the linked person.
+
+- **`lean-ctx doctor` and `lean-ctx status` say when an agent connects but
+  never calls LeanCTX.** The MCP server keeps a small private ledger of each
+  client's last five sessions (mode 0600, local only, no telemetry). When all
+  five ran at least a minute and ended without a ctx call, one line names the
+  client and a conditional fix, for example `Pi: connected 5 times without a
+  ctx call; if your agent should use LeanCTX, run lean-ctx init --agent pi`.
+  Health checks and reconnects are not counted, and nothing is shown when you
+  declined rule steering.
+
+- **LeanCTX computers from the CLI.** `lean-ctx cloud computer list|create|start|stop` lists, creates, starts and stops your LeanCTX computers, and `add`, `ssh-config` and `ssh` reach them over SSH with pinned host keys. `create` and `start` can cost money: they ask for you at a terminal or in LeanCTX Code (a script or agent without a terminal is refused before anything is sent; this guards against accidental agent calls and is not a security boundary), and without `--yes` nothing is sent: the command shows who would pay (billed to the top-up, or free hours where LeanCTX Cloud reports them, at the price per hour LeanCTX Cloud reported) and exits with `confirmation_required`. Until LeanCTX Cloud offers computers, the commands say "LeanCTX computers are not available yet." (`computer_not_available`) before any cost is shown. On a machine connected to your Personal account, `create` uses the role `general`; a Weave host is for teams. With `--yes` the request passes the release point first and is sent confirmed. A computer runs, and is billed, until you stop it. `create` uses the team or personal account this machine is connected to. LeanCTX Code reaches the same commands through the local service (`/v1/local/cloud/computers`).
+
+- **`lean-ctx cloud cpao` for people.** The lines mark each period: `(provisional)` while its revert window is open, `(status unknown)` when the cloud did not say; a settled period is not marked. Amounts round to the nearest cent and a change of zero prints `0.0%`. Not connected and connected to a Personal account each get their own line, and neither sends a request. A `403` naming a team role says that only owners and admins of the team see CPAO; any other refusal prints the server's message, or a plain refusal when it sent none. `lean-ctx cloud cpao --json` is unchanged and answers `forbidden` for every `403`.
+
+- **Plan updates reach running agents.** After a person clicks "Send to
+  agents" in LeanCTX Code and confirms, Cloud announces the new plan
+  version. The relay pulls the plan, checks its digest
+  and Cloud signature against the enrolled vault, and gives each local agent
+  a `cloud` directive on the agent bus; nothing is typed into an agent and no
+  agent is restarted. Agents answer with `ctx_agent action=ack`, and the
+  relay reports the answers to Cloud without local agent ids or free text.
+  `lean-ctx cloud plan updates --json` lists the applied versions and
+  answers. Without a Cloud signing key the relay shows "plan updates not
+  available" and applies nothing. The agent shell policy judges reads of the
+  agent records over the whole command line (variables, directory changes,
+  substitutions, pipes and listers).
+
+- **Stop a team's cloud work from the terminal (team kill switch).** `lean-ctx cloud stop --reason <text>` stops the team in LeanCTX Cloud (contributor and up), and `lean-ctx cloud stop --release --confirm <team-slug>` releases it (team or company admin, confirmed with two-factor in the browser; the command prints the page). `lean-ctx cloud stop --status` reads the state. LeanCTX Cloud enforces the stop: while it holds, the team's cloud calls, landings and Code sessions are refused. Nothing on the machine is gated, and local agent tools keep working. The same acts are the Local Read kinds `cloud.stop`, `cloud.stop.release` and `cloud.stop.status`. `cloud status --json` adds `team_stop`, `role`, `org_slug`, `company` and `step_up_url`. It reads them only from the answer the scheduler and these commands keep, never from the Cloud, and names that answer's age (`cache`, `age_s`). `team_stop` is `null` while no answer is kept yet (unknown, never a running team). A Cloud without the team stop answers the new Local Read code `not_offered` (HTTP 501 on the local socket), a refusal that is not retried, unlike `unavailable`.
+
+- **Top-up from LeanCTX Code.** The local read kind `cloud.billing.topup` (`POST /v1/local/cloud/billing/topup`, and `lean-ctx cloud billing topup [--packs N] [--json]`) opens a Stripe checkout for prepaid credit through LeanCTX on this computer, as the person LeanCTX Code is signed in as. A top-up is 1 to 10 packs of $10 (the Cloud sells $20 when no count is given). It pays model use once the plan's model credit is used up, and computer minutes after the free hours; computer minutes beyond the free hours come from the top-up only. A top-up needs no two-factor confirmation. LeanCTX Cloud decides who may buy: no top-up during the trial (`plan_required`), a confirmed email address first (the new error code `email_unverified`, a `403` like `forbidden`), and only an owner of the team (`forbidden`). Only the Stripe link reaches the app. An optional `idempotency_key` (`--idempotency-key UUID`) is passed on as the `Idempotency-Key` header, so a retried top-up opens the same checkout.
+
+- **Model list in LeanCTX Code.** The local read kind `cloud.models.catalog` (and `lean-ctx cloud models catalog --json` or `lean-ctx models --json`) hands LeanCTX Cloud's model catalog to the app unchanged, with `verified` (the catalog's Ed25519 signature checked against the Cloud's policy key; `null` when the Cloud sent none), whether the plan includes the LeanCTX models (`models_subscription`) and the gateway address. Vendors' own APIs stay listed as bring-your-own-key; LeanCTX serves only the models in `models`. No token reaches the output.
+
+- **`lean-ctx run [--cloud]`: a coding agent on a task in a fresh worktree.** `lean-ctx run "<task>"` starts Claude Code or Codex (`--agent`) in a new git worktree on branch `leanctx/run/<id>`, with the agent's own login or the LeanCTX balance (`--model-access`); `run list|status|events|stop|fetch` follow it (contract §35). `--cloud` is for a LeanCTX computer, which is not available yet (until LeanCTX Cloud offers computers it ends with `computer_not_available`, "LeanCTX computers are not available yet.", and nothing is started); then the code goes there only over SSH as a git push, never through LeanCTX Cloud. A run is billed from its first minute and starts only from a terminal: without one nothing is sent ("Starting a paid computer needs you at a terminal or in LeanCTX Code."), and without `--yes` (or a yes at the prompt) the command exits with `confirmation_required` and the price. `run stop` and `--max-minutes` kill the agent's process group 10 s after SIGTERM; `run fetch` fast-forwards the run branch; a run whose computer was stopped for an empty balance ends as `stopped` with `stop_reason: balance_empty`.
+
+- **The `lean-ctx-bin` npm package declares `"mcpName": "io.github.yvgude/lean-ctx"` (#2263).** MCP registries that verify npm package identity (such as Agentregistry) can register LeanCTX from the published package.
+
+### Changed
+
+- **One claims model: explicit `ctx_agent` claims are unit claims.** `claim`/`release` with
+  `units` now record and drop claims in the same agent lease store as the edit tools' unit
+  claims, so the pre-edit gate of every other agent sees them (`fn:parse` covers an edit of
+  `parse`; warn, or refuse under `LEAN_CTX_CLAIM_MODE=strict`), and `claims` lists edit-made
+  and explicit claims once each with their overlaps. Three changes for callers of the explicit
+  claims: a unit another agent already holds is not claimed and the reply names the holder
+  (one holder per unit); `ttl_minutes` is capped at 60 (was 1440), and re-claiming renews a
+  claim, at 60 too; `release units=[]` drops all of the agent's unit claims in the
+  repository, edit-made ones included. The old advisory store `agents/edit_claims.json` is no
+  longer read or written; while it exists, `claims` says so in one line.
+
+- **`lean-ctx init --mode governor-mcp` disables the LeanCTX Claude plugin in your user settings, once.** The core plugin `lean-ctx@lean-ctx` front-loads lean-ctx tool schemas, which the governor-mcp setup keeps deferred. That explicit init now runs `claude plugin disable lean-ctx@lean-ctx --scope user` (never uninstalls) and says so; the jobs plugin stays enabled. Where the core plugin is also enabled in local or checked-in project settings, it is only named with the command to turn it off for you, never changed, since a project change would turn it off for the whole team. `claude plugin enable lean-ctx@lean-ctx --scope user` undoes it, and the choice stays: a marker keeps every later setup, update or init from disabling it again, and leaving governor-mcp says the plugin stays as it was left. Plain setup and the post-update rewire never disable the plugin.
+
+- **Governor R5: a large code file's first whole Read comes as its outline.**
+  With the governor hooks, the first native `Read` without `offset`/`limit` of
+  a code file over 300 lines now returns its symbols with line spans
+  (`fn … @L64-72`) instead of every line, when that outline is at most half
+  the file. The model then reads the parts it needs; a second whole-file Read
+  in the same context returns the full content, so nothing is out of reach.
+  Ranged reads, small files, prose/data formats, instruction files and files
+  without extractable symbols pass through. When the host's Read stops at its
+  line cap (2000 lines in Claude Code), the outline covers only the returned
+  lines and names the rest to read with `offset`/`limit`. R5 is on by default;
+  governor installs also write `[governor] r5 = "on"` (a value you set
+  stays). `[governor] r5 = "shadow"` or `LEAN_CTX_GOVERNOR_R5=shadow` keeps
+  the native Read and logs a receipt; `off` turns it off. As with any Read, an outline Read
+  satisfies Claude Code's read-before-write check, so read the region before
+  rewriting a large file whole.
+- **Governor in Claude Code's Code Mode: scripts get native results, the
+  model gets the governed view.** Tool calls a `REPL` script makes are never
+  rewritten (a collapsed output or an outline would change what the script
+  parses), and they leave no R1 record. When the script hands such a result to
+  the model verbatim (console output, a returned string, JSON), the `REPL`
+  result carries the R2/R4 collapse or R5 outline in its place; anything the
+  script cut or reformatted stays as it is. Governor installs add `REPL` to the
+  PostToolUse matcher.
+
+- **SSO refusals in team billing keep their own code.** When LeanCTX Cloud refuses engine billing because the team requires SSO for the person (`403 sso_required`, also as the reason of a step-up), the local read kinds `cloud.billing.checkout`, `cloud.billing.portal` and `cloud.billing.credit` (and `lean-ctx cloud billing … --json`) now answer the error code `sso_required` instead of `forbidden`. The local socket still answers HTTP `403` and the message stays "sign in with SSO in the browser". LeanCTX Code offers the SSO sign-in in the browser on that code; a reader that does not know it treats it as `forbidden` and still shows the message.
+
+- **Personal rules are free and compiled by the engine.** The personal-rules
+  compiler behind `lean-ctx policy personal <status|preview|apply>` is now part
+  of the free Apache-2.0 engine (`core::policy::personal_rules`). Preview and
+  apply work locally without an account, license or installed runtime, with the
+  same rule format and limits as before; the compiled rules still land in
+  `.lean-ctx/policy.toml`. `policy personal status --json` no longer reports
+  `pro_required_for_changes`. Ready-made industry rule sets stay a LeanCTX Cloud
+  Personal feature in the same format.
+
+- **Pi, Antigravity and Codex get their lean-ctx rules where they actually read them.** Pi rules now go into `AGENTS.md` in the Pi agent directory (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`, where a leading `~` is expanded and a relative value is ignored). Antigravity rules go into `~/.gemini/AGENTS.md`. With `rules_injection = "dedicated"`, Antigravity gets its own `~/.gemini/config/rules/lean-ctx.md` with the `trigger: always_on` header it needs, and Pi is skipped, because dedicated mode never edits shared files. Codex no longer writes `instructions.md`, which Codex does not read. Setup removes the old files and blocks in `~/.pi/rules/`, `~/.gemini/antigravity/rules/` and `instructions.md`, and so does `lean-ctx uninstall`. `lean-ctx doctor` reports a shared rules file without the lean-ctx block as missing.
+
+- **The Pi extension now steers the agent toward the ctx_* tools by default.** In additive mode, `ctx_read`, `ctx_grep`, `ctx_find`, `ctx_ls` and `ctx_shell` each add a "prefer ctx_X over the built-in X" bullet to Pi's prompt guidelines, left out when the builtin is suppressed. A new session also gets one hidden note naming the active pairs, unless Pi's `AGENTS.md` already carries the lean-ctx rules block from `lean-ctx setup`, so Pi keeps one rules channel. Nothing is removed. Turn both off with `LEAN_CTX_PI_GUIDANCE=0` or `"guidance": false` in the extension's `config.json`.
+
+- **In allowlist mode, a few rarely used command forms are refused as a whole.** This is a known, conservative limitation; they are judged more precisely in a later release.
+
+- **The shell policy refuses unlimited-depth listings of the home directory and searches in the LeanCTX data directory.** `tree ~` and `ls -R ~` are refused; a listing with a depth limit such as `tree -L 2 ~` still runs.
+
+- **Pseudonymous telemetry no longer counts governor-only MCP sessions as empty.** When the host's hooks (the governor) handled tool calls during an MCP session without a single MCP tool call, the session ends as `mcp.session.hooked` instead of `mcp.session.empty`, and the day total `mcp.session.hook_calls` carries how many calls those hooks handled. The count is kept per host session, so parallel sessions in one checkout never count each other's calls; LeanCTX's own MCP tools (`mcp__lean-ctx__*`) are not counted twice; nothing is written while telemetry is off; and a session without MCP tool calls whose server knows no host session id gets no outcome instead of `empty`. See `docs/privacy/TELEMETRY-DATA-DICTIONARY.md`.
+
+### Security
+
+- **Nested secrets are masked in knowledge recall, export and CLI export documents.** A
+  secret below a credential's name (`{"token":["S"]}`, `{"auth":{"value":"S"}}`, at any depth,
+  as a number or boolean, or inside JSON kept in a string value, whole or after other text)
+  passed every text rule, which read a secret only as a string right after its name.
+  `ctx_knowledge` recall/export and the CLI's document release now mask the whole value of
+  such a member; a masked value copied elsewhere in the document withholds it, and a `jsonl`
+  export line that carries a value another line masks is left out. Readable documents keep
+  their bytes.
+- **A secret before a closing bracket is masked (#2255).** The value of
+  `(password: <x>?)`, `{token: <x>}` or `[password: <x>?]` was captured with the bracket,
+  and the shared credential baseline (`lean-ctx-protocol`) read the bracket as type syntax
+  and kept the secret visible. Unbalanced trailing `)`, `]`, `}` and `:` are now stripped
+  before the judgement, as core redaction does; `fun f(token: Session?)` and primitive type
+  annotations (`fn f(token: u64)`) stay visible in both layers.
+- **Ported from integration/3.12.3:** the detector skips placeholder URL passwords, and declared nullable
+  types (`private var token: Session? = null`) stay visible while `password: <x>?` outside a
+  declaration stays masked (#2255).
+
+- **Security fix in `lean-ctx decisions check`.** Upgrade is recommended; see advisory
+  GHSA-qmwq-pghf-v5q2.
+
+- **Shell allowlist: stricter parsing of nested expansions (#2258).**
+
+- **A session started without a project adopts its first project through a hardened check, once, and audited.** When a host starts the MCP server in `~`, `/` or an agent config directory, the first absolute path inside a project binds that project as the session's normal, writable project (#580/#649 keep working). The path is resolved first (symlinks, `..`, letter case), and the outermost project marker below home becomes the root, so a submodule or a monorepo package adopts its enclosing repository. A folder directly in home, or directly in `~/Documents`, `~/Desktop` or `~/Downloads`, becomes the root only when it is a git repository, so a stray `~/Documents/package.json` or `~/Documents/Work/package.json` does not make that folder writable. It is never adopted from the home directory or anything above it, another account's home, system directories, protected home zones such as `~/.ssh`, `~/.aws` and `~/.gnupg`, secret-like paths, agent config directories, LeanCTX's own stores, a path inside `.git` or other version-control metadata or an execution hook (`.githooks/`, `.husky/`, `.envrc`, `.vscode/tasks.json`), or (on Linux and macOS) a directory owned by another user. Windows has no ownership check yet. In an adopted project, writes into version-control metadata, those hooks and git's `core.hooksPath` are refused until the user declares the project with `lean-ctx allow-path`. Each adoption writes an `x-project_adopted` event to the local audit trail, naming the tool and the adopted root, before the call can be cancelled; it is not counted as a block or as cross-project access, and older readers accept it as an additive event. The log line names only the tool. A path whose check hangs, for example on a network mount, adopts nothing after two seconds. Calls that race to be first adopt one project, and the other call is judged against that root. With a home of `/`, or a home that does not resolve, the hardened adoption adopts nothing, and the session keeps the previous re-root unchanged, as does a markerless client working directory.
+
+- **Updated the `url` dependency to 2.5.9 (RUSTSEC-2026-0592).** The engine,
+  the Rust client, the Rust SDK, `lean-ctx-ocla-grpc` and the enterprise
+  governance and intelligence crates now lock `url` 2.5.9, which no
+  longer recurses into nested `blob:` URLs in `Url::origin()`.
+
+- **Shell policy: hardened checks for commands that can start other programs or change
+  lean-ctx state.** Update recommended.
+
+- **Shell policy hardening.** Commands are judged more strictly in allowlist
+  and strict mode (covered by the 3.12.7 security advisory).
+
+### Fixed
+
+- **The write-guard hook runs from an install path with a space.** `lean-ctx init` wrote
+  `hook write-guard` with an unquoted binary, so PowerShell split paths such as
+  `…/Author Software/…/lean-ctx.exe` and every Write failed its PreToolUse hook. It is now
+  quoted like every other hook; `lean-ctx init` or `update` repairs existing settings.
+- **`lean-ctx -c` enforces the shell timeout when stdout is a regular file (#2268).**
+- **GitHub Copilot CLI shows why lean-ctx denied a tool call (#2254).** The deny output now
+  carries `permissionDecisionReason` beside the decision instead of "No reason provided".
+- **Nullable type annotations are no longer redacted (#2255).** `private var token: Session? =
+  null` (Kotlin, Swift) kept the type masked. A `Name?` value now stays visible only on a
+  line that starts by declaring it (`val`/`var`/`let`, or a `fun`/`func`/`init`/`constructor`
+  parameter list); `password: Welcome?` in `.env`, YAML, URLs or prose stays masked.
+- **Pi: a failed read no longer prints into the prompt editor (#2256).** `ctx_read` on a missing
+  file printed "bridge call failed, falling back to CLI: ENOENT" into Pi's editor. The file
+  error now reaches the transcript as the tool's error, and bridge fallbacks, transport
+  errors and reconnects are no longer written to the console; `/lean-ctx` shows the last one.
+
+- **The presence "working on" line no longer leaks folder names.**
+  `working_on` kept paths behind a flag or key (`--root=/Users/ada/acme-bank`,
+  `-I/…`, `path:/…`) whole and cut only the first word of a path with spaces,
+  so `/Users/ada/My Projects/acme-bank/login.rs` left
+  `Projects/acme-bank/login.rs`. A path now starts at any `/`, `\`, `~/`,
+  `~user/`, UNC or drive spelling that no name character precedes, and
+  everything through the last separator in the rest of its segment is cut,
+  so only the final part stays (`C:\Users\ada\OneDrive - Acme Bank\x.rs` →
+  `x.rs`). The cut is deliberately generous: a relative path that follows an
+  absolute one in the same segment goes too (`read /repo/a.md src/main.rs` →
+  `read main.rs`).
+
+- **`lean-ctx doctor` counts what it lists, and the receipt store is CRIT only when it really refuses.** `--json` `passed`/`total`/`needs_attention` are now counted from the emitted `checks` (each entry carries `needs_attention`; unscored entries that are not ok are counted as `optional`), and the text summary uses the same counts. `Capacity [gateway receipts]` no longer says CRIT far below its ceiling because a maintenance pass under another, smaller ceiling stamped the store full: the stamp records the bytes the pass left and every reader judges them against the one ceiling the write path, the pass and doctor share.
+
+- **The installers confirm that the daemon came back after an upgrade.**
+  `install.sh` and `install.ps1` restarted a daemon that ran before the binary
+  swap and took a zero exit from `lean-ctx daemon restart` as success, although
+  an autostart unit starts the daemon asynchronously and may fail afterwards.
+  Both now poll the new binary's `daemon status` for up to
+  `LEAN_CTX_DAEMON_WAIT_SECS` seconds (default 10), print
+  `Daemon running on the new binary.` once it is up, and warn with the
+  commands to check and start it when it is not. The install itself stays
+  successful; a failed `daemon restart` is reported on stderr without waiting.
+
+- **`lean-ctx restart` and `lean-ctx daemon restart` exit 0 only once the daemon is up.** Both commands used to report success right after asking the autostart service (or the spawner) to start the daemon, without checking that it came up. They now wait up to 10 s for a verified daemon process and its socket in the active data dir, and otherwise print "Daemon did not come up within 10 s …" and exit 1, so LeanCTX Code can roll back an update whose daemon does not start.
+
+- **`lean-ctx update` restarts the daemon on the new binary and checks it.**
+  The self-updater replaced the binary but left a running daemon on the old
+  one until the next login. After a successful update it now restarts the
+  daemon only when it ran before the swap, through the same channel as
+  `lean-ctx daemon restart` (the LaunchAgent on macOS, the systemd user unit on
+  Linux, a direct start by the new binary on Windows or without a unit), and
+  waits until a deadline of `LEAN_CTX_DAEMON_WAIT_SECS` seconds (default 10,
+  as the installers; an invalid value is named and ignored) for the daemon to
+  report the new version. The deadline covers only that check: the restart
+  before it is bounded by the stop sequence and the service manager's own
+  timeouts (`systemctl --user stop/start` waits up to the unit's
+  `TimeoutStopSec`/`TimeoutStartSec`, 90 s by default). A daemon that does
+  not come back, or reports
+  another version, is named on stderr with the commands to check it; the
+  update stays installed and `lean-ctx update --rollback` remains available.
+  A daemon that was stopped stays stopped, and a deferred Windows swap says
+  to restart it afterwards. An unattended update (`--scheduled`, or
+  `--quiet` alone as older timer units and cron entries run it) without an
+  autostart unit does not start the daemon itself (on macOS it would inherit
+  the updater's deny-~/Documents sandbox, on Linux it would die with the
+  timer unit) and says to run `lean-ctx daemon restart`. On macOS the
+  LaunchAgent re-wrap's restart is not repeated, but a daemon started by
+  hand next to the LaunchAgent is still stopped and restarted.
+
+- **Pi replace mode keeps the `<skills>` section in the system prompt
+  (#2260).** Pi renders the section only while its `read` or `bash` tool is
+  active, and replace mode removes both, so the model was never told that a
+  skill exists. pi-lean-ctx now adds the section in `before_agent_start` with
+  Pi's own layout and names `ctx_read` as the tool that loads a skill's
+  `SKILL.md`. Additive mode and hybrid shell routing are unchanged, since Pi
+  renders the section itself there.
+
+- **`ctx_read` and `ctx_patch` say which base a relative path used (#2262).**
+  After a `ctx_shell` call whose `cwd` is in another git checkout (a worktree),
+  relative paths resolve against that `cwd`, not the project root (#707), but
+  the schemas still said "project-relative". The `ctx_read` `path` and
+  `ctx_patch` descriptions now state the rule, and both tools add a
+  `[lean-ctx: path base moved: …]` line naming the base and the project root
+  the first time a session resolves a relative path against a moved base; a
+  refused `ctx_patch` always carries it. A path written relative to the
+  project root that points into the active checkout (the doubled path) is now
+  resolved the same way by both tools: `ctx_read` reads and `ctx_patch`
+  patches that file, when it exists, is a regular file inside the active
+  checkout and the path jail admits it; otherwise `ctx_patch` refuses as
+  before. `ctx_patch` says it patched that file only when it actually rewrote
+  it, never on a dry run, a no-op or a refusal. `ctx_patch` `ops[]` paths now
+  resolve against the same base as a single op; a batch is never substituted,
+  so it never reports a file it did not patch.
+
+- **Team decisions work right after `cloud link`.** On a connected machine
+  the plain `lean-ctx cloud link <ws>/<vault>` now shares the project at
+  once, as `cloud link --json` already did, so `cloud decisions push`,
+  `list` and `create` no longer answer "not linked" until a `cloud sync`.
+  A first share that waits for a yes names the command to answer it.
+- **`cloud status` no longer asks a connected machine to connect again.**
+  A linked project that is not shared yet now says which vault it is
+  linked to and suggests `lean-ctx cloud sync`.
+- **Policy refusals are named as such.** When LeanCTX Cloud's policy
+  refuses a decision (`policy_denied`, a policy chain that does not merge
+  or sharing that is not confirmed), `cloud decisions create --json` and
+  `list --json` answer the new Local Read error `policy_denied` (socket
+  `403`) with `cloud_code`, `member`, `level` and `action`, instead of
+  `forbidden` or `internal`.
+
+- **`ctx_shell` no longer refuses a `gh api` loop as a program run on lean-ctx's own state when a reassigned variable also appears inside single quotes (#2261).** In `c=""; for p in 1; do gh api -f c="$c" -f q='($c)' …; c=$(echo q); done` the state guard also substituted the literal `$c` inside `'($c)'`, so the run-time value of `c` was read as a path into `~/.config/lean-ctx`. A `$` or backtick inside single quotes is now text, as in the shell. A variable that really expands to the state directory is still refused, and segments that may run a word as shell code later (`trap`, `ssh`, `watch`, a shell or a wrapper, `git`) or use `$'…'` or a here-document keep the old reading.
+
+- **`ctx_shell` no longer refuses a copy to a variable that holds literal text around a `date` substitution as a write to lean-ctx's own state (#2267).** In `backup=".git/backups/x.$(date -u +%Y%m%dT%H%M%SZ).$$.bak" && cp -p f "$backup"` the state guard bound `backup` to `~/.config/lean-ctx` alone and dropped the literal text, an overblock. Where every substitution in the value is a `date +FORMAT` whose output holds no `/` or `.`, and the literal text before it is a relative path inside the working directory, the value now stays literal and the substitution is judged as a glob (`.git/backups/x.*.bak`). Any other run-time value keeps the fail-closed reading, and its refusal now names the words the command wrote (`cp -p f $b`) instead of the state directory.
+
+- **Rules setup and uninstall no longer drop user text around the lean-ctx block.**
+  A rules file whose `<!-- /lean-ctx-rules -->` line went missing is now
+  refused with a hint by setup, and left untouched by uninstall, instead of
+  losing everything after the start marker, and
+  a marker quoted inline in your own prose no longer counts as a block.
+  Uninstall removes only the marked block from a lean-ctx rules file and keeps
+  your notes beside it; a file that merely mentions lean-ctx stays, and
+  Antigravity's and Pi's `AGENTS.md` need both marker lines. Antigravity
+  frontmatter saved with CRLF or a byte-order mark is kept, and a CRLF file
+  keeps its line endings when setup or uninstall rewrites it; a setup and
+  uninstall round trip gives a CRLF file back byte for byte. Uninstall
+  rewrites rules files atomically and never through a symlink that leaves your
+  home directory.
+- **Dedicated mode now edits shared rules files once:** with
+  `rules_injection = "dedicated"`, setup removes the lean-ctx block an earlier
+  shared install left in `~/.gemini/GEMINI.md`, `~/.gemini/AGENTS.md` or
+  OpenCode's `AGENTS.md` (your own text stays, a backup is kept), so the rules
+  load once. This happens only after the dedicated rules file was written.
+- **Pi:** the block names the extension's `ctx_grep(pattern, path)`,
+  `ctx_find(pattern, path)` and `ctx_ls(path)` tools, `lean-ctx rules diff` no
+  longer reports a freshly synced Pi block as drifted, setup detects Pi through
+  its `AGENTS.md` (also under `PI_CODING_AGENT_DIR`), and
+  `PI_CODING_AGENT_DIR=~\pi` works on Windows in setup and in the pi-lean-ctx
+  extension, as it does in Pi.
+
+- `lean-ctx savings --period all` reports all recorded savings instead of stopping with an error.
+
+- **Shell policy: `#` comments are read like the shell reads them in nested scripts.**
+  The per-command checks for `trap` actions, alias bodies, inline scripts,
+  command substitutions and PowerShell argument groups now remove comments
+  the way POSIX sh does (a `#` at the start of a word, outside quotes and
+  `${…}`, up to the end of its line) before splitting the script into
+  commands, so a quote, backtick, `$(` or backslash inside a comment no
+  longer changes how the following lines are read. A `#` inside a word
+  (`a#b`, `$#`, `${#x}`, `${x#y}`) or inside quotes keeps its meaning. A
+  script with comments whose quoting the shells read differently is refused.
+- **Shell policy: `case` arms with a comment or here-document.** An arm
+  holding a `#` comment or a here-document (`<<`; a `<<<` here-string stays
+  fine) is refused instead of being split at a `;;` inside it. A `case` in a
+  command substitution is read both as written and without its comments,
+  and the arm bodies of both readings are checked. Without an allowlist,
+  `trap` actions, alias bodies and the commands `watch` or `git --exec` run
+  now get the same substitution and here-document handling as the line itself.
+
+- **Background vault sync no longer retries a `404` or a `401` forever.**
+  A `404` was retried with every backoff, without end (thousands of retries
+  on one machine). It still backs off like any failure, but the third `404`
+  in a row, each at least 10 minutes after the last counted one, pauses the
+  vault (`parked: true`, code `not_found`), so a snapshot that changes during
+  a download or a short proxy error during a LeanCTX Cloud deploy does not
+  pause it. A paused vault is tried again every 6 h, and at once after
+  `lean-ctx cloud connect` or a change of `[cloud] url`. A reconnect clears
+  the old `not_found` code and error text. A `401` now sets
+  `needs_login: true` with code `needs_login` (formerly `unauthorized`): the
+  vault is not paused, but a push on write skips it and the background sync
+  tries it again only after 6 h, then every 24 h, so a short sign-in outage
+  on LeanCTX Cloud heals by itself; a reconnect or a successful
+  `lean-ctx cloud sync` ends it at once.
+  `lean-ctx cloud sync status --json` now always writes `parked` and
+  `needs_login`. The error log gets one line when a vault is paused or needs
+  a login.
+
+## [3.12.6] — 2026-11-15
+
+### Added
+
+- **Nine more Local Read kinds.** The local read surface now serves `overlays.list`,
+  `overlays.removed`, `checkpoints.list`, `session.context`, `session.handoff`,
+  `session.value`, `update.status`, `security.status` and `telemetry.status` as JSON documents
+  (`GET /v1/local/...` and the matching `--json` CLI commands, e.g. `lean-ctx overlays list
+  --json`, `lean-ctx session context --json --session <id>`). A local client reads them
+  instead of parsing `ctx_control`, `ctx_checkpoint` or `update --status` text. Every body is a
+  function of the stored data, with no generated timestamps or counters, and is released
+  through the tool run of its tool. Project kinds need a project root; overlay removal only
+  accepts files inside the project. The status documents carry versions, switches and counts
+  only: no paths, digests, secrets or installation id.
+
+- **Shared parse cache across worktrees (#2247), opt-in.** With `[cache] derivations_enabled =
+  true` or `LEAN_CTX_DERIVATION_CACHE=1`, index builds reuse BM25 chunks, the deep analysis
+  behind graph and call-graph edges, and graph-scan signatures by exact content hash plus
+  language, path selector and build identity. A fresh worktree then parses only the files it
+  changed. Only pure parse results are shared: no project index, root, absolute path, retrieval
+  result or permission decision. The store (`derivations_dir` /
+  `LEAN_CTX_DERIVATION_CACHE_DIR`, default `<cache dir>/derivations`) must be a private
+  directory of the current user. It refuses links and FIFOs, writes atomically, treats
+  corruption as a miss, and evicts the oldest entries beyond `derivations_max_bytes`
+  (default 512 MiB). Output after a parser panic is never stored. The setting is read once per
+  process, so a running daemon picks up a change after a restart. Requested by @dkiaulakis.
+
+### Fixed
+
+- **A Windows Cockpit can no longer exhaust system memory (#2252).** On Windows, the Engine now
+  starts `leanctx-cockpit.exe` in a job that caps its committed memory at 4 GiB and ends it
+  when the Engine goes away. A Cockpit that reaches the cap fails its allocation and is
+  restarted after the usual backoff, instead of committing tens of GiB until Windows runs out
+  of virtual memory. `LEAN_CTX_COCKPIT_MEMORY_MB` sets another cap (at least 256; `0` turns it
+  off); if the job cannot be set up, the Cockpit runs without a cap and the log says so. When
+  a Cockpit exits, the log names its exit status, on Windows its peak memory against the cap,
+  and the last whole lines of its stderr (at most 4 KiB), with the session tokens and
+  credential-shaped text redacted. Before, stderr was discarded and a restart was logged only
+  as "cockpit exited". Reported by @vik-borisov.
+
+- **`ctx_read` task mode no longer runs for hours on large files.** The MMR line ranking rebuilt
+  both token sets for every candidate and selected pair, so one read on a large file could run
+  for hours and a long-lived MCP server kept 150–550 % CPU. Token sets are now built once per
+  line and each round costs linear time. Selection order, ties and scores are unchanged; a test
+  checks the result against the previous implementation.
+
+## [3.12.5] — 2026-11-13
+
+### Added
+
+- **Configurable multi-repo root limit (#2237).** `ctx_multi_repo` still admits 16 roots by
+  default; `max_roots` in `multi-repo.toml` or `LEAN_CTX_MAX_ROOTS` (which wins) raises it,
+  up to a hard ceiling of 256. An invalid value is ignored. Roots a saved `multi-repo.toml`
+  or `--root` lists always load (up to the ceiling), so a process without the env cannot
+  drop them and then overwrite the file. The `add_root` error names both
+  settings, `list_roots` shows the limit, and `save_config` keeps `max_roots` and `rrf_k`
+  that are already in the file.
+
+### Fixed
+
+- **A knowledge category can be listed whole through `recall` (#2248).** `ctx_knowledge
+  action=recall category=<c>` showed at most `recall_facts_limit` facts (`showing 10/41`) with
+  no way to reach the rest, and only listed facts are refreshed against decay. The call now
+  takes `limit` (up to a hard ceiling of 200) and `offset`; the header names the window
+  (`showing 11-20/41`) and, while facts remain, the next offset. `lean-ctx knowledge recall
+  --category <c>` takes `--limit` and `--offset`. Every fact a window returns counts as
+  recalled, as before. `memory.knowledge.recall_facts_limit` in a project's `.lean-ctx.toml`
+  sets that project's default window; a regression test now covers it. Query and bare recall
+  are unchanged. Reported by @antojk.
+
+- **`ctx_multi_repo search` across several roots (#2244).** With two or more roots every
+  search failed with "search source authority changed or is unavailable": one source view
+  was held for the whole search while each root's index re-bound the request to its own
+  project. Each root is now searched under its own project's view and content policy; a root
+  withheld by its policy, or whose authority cannot be resolved, is named in a warning and
+  the others still answer. A requesting project under an active policy still refuses the
+  whole search, checked before and again after the roots are read. `list_roots` says "index loads on first search" instead of
+  "pending".
+
+- **Cockpit starts on Windows with a shared `%TEMP%` (#2203).** The Cockpit's private copy
+  was staged under `%TEMP%\leanctx-runtime-private`; when `%TEMP%` or a folder above it grants
+  other users write access (`C:\Temp`, managed profiles) the private-directory check refused
+  it ("DACL grants an untrusted principal write or ownership access") and `lean-ctx cockpit`
+  answered 503. The copy is now staged beside the installed runtime, whose private ACL the
+  install already established; `%TEMP%` is no longer used.
+
+- **Shell gate reads `config.toml` for directory-service accounts on musl (#2236).** The
+  static `x86_64-unknown-linux-musl` build has no NSS, so an account served by SSSD, LDAP,
+  NIS or winbind had no home in the account database: the release gate never read the
+  user's `config.toml` and ran on the built-in defaults. When `getpwuid_r` finds nothing,
+  Linux builds now ask `getent passwd <uid>` (only `/usr/bin/getent` or `/bin/getent`,
+  root-owned and not group/world-writable, empty environment, 3 s timeout) and accept the
+  home only when the line names this uid and an absolute directory. `$HOME` is still never
+  consulted. The lookup is resolved once per process, a failed or timed-out one included: a
+  restart retries it. When no home can be found, the block
+  message says that no config location exists instead of naming `~/.lean-ctx/config.toml`,
+  and `lean-ctx doctor` reports the shell allowlist as running on defaults.
+
+- **`ctx_glob` walks only as far as the pattern reaches (#2250, thanks @dkiaulakis).** A
+  pattern with a `/` and no `**` (`src/*.rs`, `.tmp/prefix*`) now descends only through its
+  literal leading directories and no deeper than its own component count; a leading `./`
+  anchors a name to the directory's own entries (`./prefix*`). Recursive walks (`**`, or a
+  slash-free name, which still matches at any depth) stop after 200,000 visited entries and
+  say `complete=false (walk budget 200000 entries reached)`; a walk cut short by
+  `max_results` says `complete=false (result cap N reached)`. Ignore rules, confinement and
+  secret-path redaction are unchanged.
+
+### Security
+
+- **Rule-file backups and the `replace_symbol` temp file no longer follow a planted symlink
+  (GHSA-x992-2945-crwx).** `lean-ctx init --agent` and `doctor --fix` wrote the backups
+  `AGENTS.md.bak`, `.cursorrules.bak` and `.claude/rules/lean-ctx.bak` with a plain copy, so a
+  cloned repository that shipped such a name as a symlink had the repository's own rule file
+  written outside the project (for example to `~/.bash_aliases`). The backups now go through
+  the confined write, which refuses a symlinked component, and keep the source's permission
+  bits. `lean-ctx uninstall` now writes its `<file>.lean-ctx.bak` backups of the project's
+  `AGENTS.md` and `.hermes.md` the same way. The headless `ctx_patch replace_symbol` path
+  staged its edit in a fixed-name temp file and now uses the shared atomic writer with a
+  fresh, unpredictable temp file. Reported and fixed by @kasparovabi.
+
+- **quinn-udp 0.5.16 (RUSTSEC-2026-0538).** The indirect dependency `quinn-udp` moves from
+  0.5.15 to the patched 0.5.16; its receive loop could spin after a truncated datagram.
+- **hono 4.13.18 and @hono/node-server 2.1.8** in the `pi-lean-ctx` package lockfile
+  (from 4.13.13 and 2.1.5; Dependabot #2246, #2243).
+
+## [3.12.4] — 2026-11-12
+
+### Added
+
+- **Claude Code mod works with Code Mode.** The mod is now two plugins from the same local
+  marketplace and version: `lean-ctx` (cockpit, focused tool surface, compaction, `/leanctx`)
+  hooks no tool calls, and `lean-ctx-jobs` carries job wakes, sleep answers and native Bash
+  shaping (`/leanctx-jobs`). `lean-ctx claude-mod install` adds `lean-ctx-jobs` to existing
+  installs and keeps it disabled if you disabled it. `lean-ctx claude-mod code-mode [claude
+  args…]` starts one Claude Code session in Code Mode with `lean-ctx-jobs` off, the proxy
+  bypassed and remote control at startup off; user settings are not changed. It refuses
+  to start when `ANTHROPIC_BASE_URL` points at a gateway other than the lean-ctx proxy, and
+  when you pass your own `--settings`. Upgrading: the `wake_on_job_finish` and
+  `shape_native_output` options moved to `lean-ctx-jobs`; set them again there in `/config`
+  if you had changed them.
+  lean-ctx's Claude Code `PreToolUse` hooks now carry `"onFailure": "continue"`: in Code
+  Mode a failing hook would otherwise refuse the tool call, and a broken lean-ctx install
+  never blocks tools in either mode (Claude Code before 2.1.295 ignores the field). In Code
+  Mode the per-turn routing reminder skips script-output polls, so it is billed per turn,
+  not per poll. `lean-ctx doctor` shows whether Code Mode is ready (or names the gateway or
+  the outdated hooks in the way), and `lean-ctx proxy status` names the launcher. While
+  Code Mode's `REPL` tool is offered, the mod adds one line to the system prompt with the
+  call form for lean-ctx tools (`tools["mcp__lean-ctx__ctx_read"](…)`): the hyphenated
+  server name made Claude guess wrong names twice per session.
+
+- **Policy enforcement acknowledged to Hive (D4).** The bus hello now names the features
+  `policy_advanced` and `policy_applied`, so Hive delivers its `policy.advanced` nudge (it
+  sends that nudge only to Instances that name the feature). Once per version and digest of a
+  verified policy that is in force and that Hive acknowledged, the Instance sends one
+  `policy.applied` frame: `version`, `digest`, `key_id`, `applied_at` and `sessions` (the live
+  app sessions enforcing it). It sends the frame only when Hive's `hello.ack.features` names
+  `policy_applied`. An expired, outdated or unverified policy is never reported. Local Read
+  `policy.sessions` adds `installed.enforcement` (`applied_version`, `acknowledged_at`,
+  `sessions`, `reported_at`), additively.
+
+- **ECCP L/I/G change classifier (task 156).** `scripts/change-class <base> <head>`
+  prints `L` (no public Rust item changed), `I` (public items only added) or `G`
+  (public item changed or removed, Cargo features or dependency tables,
+  `Cargo.lock`, `build.rs`, Cargo config, toolchain pin, CI configuration or a
+  generated registry) from the git objects alone, without a build or network,
+  and serves as `$ECCP_CLASSIFIER` for `scripts/eccp-envelope`.
+
+- **ECCP change envelope in git notes (task 157).** `scripts/eccp-envelope` writes,
+  shows and verifies a `leanctx.change-envelope/v1` JSON note under
+  `refs/notes/eccp` on a merge request head: intent, base, class, read set,
+  derivations and check evidence (`docs/contracts/change-envelope-v1.md`).
+
+- **Audit entries v2 bind each tool call to its session (ent3-1).** Every new
+  audit-trail entry carries `v: 2` and a chained `v2_hash` over its timestamp
+  and, for a call of an MCP session, the `session_id`, a per-session `seq`,
+  the decision and an output digest, so an edited timestamp, seq or fact fails
+  `verify_chain` and `verify_chain_full` at that entry. Input and output digests
+  are HMAC-SHA256 under the engine-local key (`hive/receipts.hmac-key`, never
+  uploaded). The v1 `entry_hash` is unchanged: older engines and
+  `leanctx-verify` still verify a mixed trail, and an entry of a newer version
+  counts as forward-compatible, not as tampering.
+
+- **Managed configuration for MDM-provisioned machines (task 169).** An organisation can
+  preconfigure an Instance through a macOS configuration profile, the Windows policy key
+  `HKLM\SOFTWARE\Policies\LeanCTX\Managed` or `/etc/lean-ctx/managed.toml`
+  (`leanctx.managed-config/v1`, `docs/contracts/managed-config-v1.md`). Managed
+  `hive.url` and `hive.root_key` win over `[hive]` and `config set` on them is refused;
+  `hive.org` refuses an enrollment for another org; `hive.require` makes tools refuse
+  until the machine is signed in and has a policy floor. A carrier that is malformed,
+  a symlink, or not root-owned (it or its directory) fails closed; it is checked and
+  read through one open handle. `hive status` and the cockpit `hive status --json`
+  (`managed`, since 1.7) show the carrier and each member.
+
+- **Unit claims warn before two agents edit the same code.** A `ctx_patch` or `ctx_edit`
+  write claims the functions, types and Markdown sections it touches for the editing agent
+  (10-minute lease, renewed on each edit). When another agent holds a claim on a touched
+  unit, the write goes ahead and the result names the holder (`LEAN_CTX_CLAIM_MODE=warn`,
+  the default). `strict` refuses the write before anything is written, and `off` turns the
+  check off. `ctx_agent action=claims` lists the live claims. `action=plan_claims` plans a
+  task against them, through an optional local planner (`LEAN_CTX_CLAIM_PLANNER`) or a
+  built-in fallback without network, and claims the free units. Claims are released when
+  the agent reports `status=finished` and when the server shuts down.
+
+### Security
+
+The first five fixes below were reported by @dkiaulakis.
+
+- **A redirection written another way cannot write past the gate (GHSA-4gm5-2mgw-9r9r).** A
+  redirection with a file-descriptor prefix, an `&>`/`>|`/`<>` operator, a quoted or escaped
+  target, or no space before its target was missed, so an agent shell could write lean-ctx's
+  own state or an unlisted file. The gate now reads every redirection in its canonical form
+  before any other check.
+
+- **A command inside `( … )` or `{ …; }` is checked like any other (GHSA-9jrf-q94p-frhr).** A
+  subshell or group was one segment to the gate, whose first word (`(eval`, `(rm`) matched no
+  rule, and a redirection after the group was dropped. Every group is now opened into its
+  commands for the checks, and a redirection after it is checked too; a command in a `case`
+  arm or after `then`, `do`, `else` or `coproc` is judged as its own command. The line that
+  runs is unchanged.
+
+- **The state guard follows the working directory and the values a line builds
+  (GHSA-cfmv-qg29-3rvp).** Repeated or conditional `cd ..`, a `cd` in a loop, function or trap,
+  `CDPATH`/`HOME`/`OLDPWD` assignments, variables assigned or read at run time (also
+  `${d:=…}` and `set --` arguments, also inside a longer word), the shell's own
+  `$PWD`/`$OLDPWD`/`$_` and `~+`/`~-`/`~N`, brace and parameter expansions, function
+  arguments, `alias` bodies, `GIT_DIR`-style variables, versioned interpreter names
+  (`python3.12`, `node@20`), `deno eval`/`bun -e`, awk `system()`/pipes/output redirection
+  (also in `-e`/`--source` programs; a program read from stdin with `-f -` or `-f /dev/stdin`
+  is refused) and in-place writers (`sed`, `perl -i`, `sort -o`, `gzip`,
+  `patch`, `split`, `tar`/`unzip` extraction) could reach lean-ctx's own state unseen. A write
+  whose target cannot be placed is now refused (fail closed); read-only commands are unchanged.
+
+- **A read-only git subcommand cannot write lean-ctx's state or run a program
+  (GHSA-fv44-pm58-9c8p).** When git runs at or above lean-ctx's state, `log`/`diff`/`show`/`grep`
+  and the other read subcommands were allowed whatever their options, so `--output=…`,
+  `--ext-diff` with `-c diff.external=…`, a `-c`/`--config-env` pager, fsmonitor or alias,
+  `--paginate`, `--textconv` or `grep -O` could write a file or run a program. Those options are
+  now refused there; plain reads such as `log --oneline` and `diff --stat` still pass.
+
+- **Context admission never delivers a value the secret detector flagged
+  (GHSA-xmx8-69qv-7f86).** The detector and the redactor read different spans of one
+  comparison or key/value expression: the operand with or without the rest of its operator
+  (`==`, `:=`), with or without a trailing `)` or `:`. The redactor could judge a flagged value
+  benign and leave it unchanged, and admission then delivered it as `AllowRedacted`, because it
+  only re-checked text it had rewritten. Both layers now judge the same operand, so a
+  comparison operand is masked exactly when its `key=<value>` form is. Unchanged text is
+  re-checked after a reported value too and is withheld (`redaction.incomplete`) when the value
+  is still there. A benign comparison such as `if (token==unit_reference):` is no longer withheld.
+
+- **Memory compaction, context bundles and rule exports do not write through a symlink
+  (GHSA-mq5c-rjv9-2fc3).** Reported by @kasparovabi. `ctx_compress_memory` wrote its backup
+  (`<name>.original.md`) and the compacted file, and `ctx_pack` / `lean-ctx pack` wrote the
+  bundle file, with a plain write after the path jail check. The jail leaves a dangling link
+  unresolved, so a symlink a cloned repository shipped could redirect the write to a file
+  outside the project. These writes now go through the confined write, which refuses a
+  symlinked component below the project root, and a memory file that is itself a symlink is
+  refused before it is read. The compacted file and its backup keep the original's permissions.
+  The same applies to `lean-ctx export-rules` (`AGENTS.md`, `CLAUDE.md`, `CODEBUDDY.md`,
+  `.cursor/rules/…`) and to the artifact registry that `ctx_artifacts action=remove` rewrites.
+  A rule file that links to another file, such as `CLAUDE.md` → `AGENTS.md`, is now refused
+  with an error instead of written through, and a new bundle file is readable only by its
+  owner (0600).
+
+### Changed
+
+- **Library crates carry new versions.** `lean-ctx-protocol` 0.7.0 adds the Hive model catalog,
+  three routing members of the security policy and the `models.subscription` right, which
+  changes its public types; `lean-ctx-ocla` 7.0.0, `lean-ctx-workgraph` 0.3.0 and
+  `lean-ctx-tasks` 0.2.0 expose those types and move with it.
+
+### Fixed
+
+- **A PowerShell-shaped command with a non-ASCII character no longer panics the shell gate.**
+  The verb-prefix check sliced the command name at a byte that could fall inside a
+  multi-byte character (`A-bᲳ`); it now compares bytes, so such a name is no match.
+- **The cockpit's proof no longer pins a core per session on a large audit trail (#2240).**
+  `lean-ctx value --session` read the whole segmented trail into memory and the savings
+  ledger twice; it now streams both once, skips segments sealed before the session began
+  and lines that cannot name the session. The cockpit proves only in a session whose
+  sidebar was drawn (background spare sessions never draw one), backs off up to an hour
+  after a failed or timed-out proof, and `/cockpit` still proves at once. Thanks
+  @jenseinar for the report.
+
+## [3.12.3] — 2026-11-10
+
+### Added
+
+- **Process v1 G6 and checker ≠ author on Hive tasks.** Submitting a task that carries
+  `process` now runs the G6 gate in the Instance: the locked tests must be unchanged against
+  `spec_commit` and must actually run and pass in a clean rerun, else the submit is refused
+  with the rule and the paths, and nothing is sent. A verify is refused for the session that
+  claimed or submitted the result. Tasks without `process` keep today's path, and no Hive
+  serves process tasks yet. Known gap: code under test runs as the agent's Unix user and
+  could forge a passing report; details and the planned fix are in the module documentation
+  of `rust/crates/lean-ctx-hive/src/tasks/process.rs`.
+  G6 also asks the compiler which locked tests exist at `spec_commit` (one extra build in a
+  private copy; no test of `spec_commit` runs), so a locked test the parser cannot name
+  (macro-generated, `#[cfg_attr(test, test)]`) must still pass in the judged run. This can
+  roughly double a G6 run's time.
+  G6 runs on Linux, macOS and Windows. On macOS a kqueue watch notices a renamed or removed
+  ancestor of the run tree (as inotify does on Linux). On Windows the run uses Git for
+  Windows' `sh`, an environment built from the known folders and a job object; there the
+  tree's ancestors have no rename protection and locked files are pinned by content,
+  attributes and write time (details in `tasks/gate_run.rs`).
+- **P4 tripwires: new crate `lean-ctx-tripwires`.** A pure, deterministic diff analyzer that flags the documented reward-hacking tricks (touched tests or graders, removed or weakened asserts, new skips, a falling test count, fixture constants, branches on test inputs, time/hash/assert overrides, swallowed errors, mock-only tests, edit cycles, plus `unparsable`) and returns a `leanctx.process.tripwires/v1` report; a hit routes to a person, never to automatic acceptance. Not wired into the gate yet.
+
+- **Each app session is its own Hive worker (E48).** An agent registered with
+  `LEAN_CTX_SESSION_ID` set gets the role `<role>-s<tag>`, where the tag is 8 base32
+  characters of a blake3 hash of the session id. It is stable across MCP restarts, so every Hive
+  Desktop session appears on Hive and in the roster as its own worker (`coder-s…`). A reviewer
+  session on the same Instance can now pass Hive's `self_verify`, while a subagent of the same
+  session is still the same worker and is refused. Without a session id the shared
+  `(host, role)` worker is kept as before. One key (`attach::agent_worker_key`) now drives task
+  links, attach, roster, friction and worker accounting. The session id comes from the
+  environment, so this separates sessions as hygiene, not as a trust boundary: the boundary
+  stays the Instance. Upgrade note: a claim taken before the upgrade by the shared worker
+  belongs to a different `wkr_`, so let it expire or release it and claim again.
+
+- **Meta Muse Code agent target (#2198).** `lean-ctx init --agent muse` and `setup` register the
+  lean-ctx MCP server in `$XDG_CONFIG_HOME/muse/settings.json` (default
+  `~/.config/muse/settings.json`). The writer adds the mandatory `"schema_version": 1` when it is
+  missing, keeps every other key and server, and merges into the root the file already uses —
+  canonical `mcpServers` or legacy `mcp_servers` — because Muse disables MCP when both appear;
+  a file that already mixes them is left untouched with an error. Re-runs are no-ops, `uninstall`
+  removes only the `lean-ctx` entry, and `doctor` checks the entry. Muse Code is MCP-only: its
+  PreToolUse output schema is closed and an `allow` never skips approval, so shell rewrites would
+  add prompts. Guidance reaches it through the project `AGENTS.md` it auto-loads.
+
+- **Task priority: the boards carry the order of work.** A task's priority (`high` |
+  `normal`) and labels (up to 16 of `[a-z0-9-]{1,32}`) are set with
+  `lean-ctx hive tasks priority <n> high|normal` / `labels <n> a,b|--clear` (C0 2.2 E47
+  `PATCH` at the task's `fields_version`, read again and resent once on `stale_base`), from
+  Hive Desktop over `/v1/local/hive/tasks/{n}/priority|labels` (`tasks.ack`), and by a Queen
+  session with `ctx_tasks action=prioritize`. Local tasks take the same verbs
+  (`lean-ctx tasks priority|labels`, `/v1/local/tasks/{n}/priority|labels`, event
+  `fields`). Lists show high first, then by number, an older high task included (the high
+  tasks are fetched beside Hive's newest-100 page); a list a full Hive answer may have cut
+  is marked `partial` (JSON `partial: true`, a `(partial: …)` line in text). JSON
+  rows carry `priority`, `labels` and `fields_version`. A wrong value is refused before any
+  request. Only a person (the app, the person's own CLI) and Queen sessions the app
+  registered over the local socket (`/v1/local/queens`, socket only) set them; workers read
+  them. A self-declared bus role is never enough.
+
+- **The bus refuses approvals in a person's name (process v1 §7).** `ctx_agent post` and
+  `send` refuse an agent's message, with a named rule and nothing rewritten, when it
+  speaks for a person (`on_behalf_of`, `400 invalid_field`: the `on_behalf_of` field or
+  "on behalf of …" / "in the name of …" in its text), states or hands off a person's
+  decision (`approval_on_behalf`, `403 forbidden_right`: decision fields with a person as
+  decider, a handoff of an Inbox item, consent, G2/G9/G10 approval, release, deploy,
+  secret or rights decision, or a sentence such as "the owner approved …"; questions,
+  negations and "waiting for" never match), or passes on what was refused for the sender
+  (`denied_forwarded`, `403 forbidden_right`: a place Hive denied, a publish Hive refused,
+  a vetoed lock or handoff). These three are always enforced. The checks cover questions,
+  answers, offers and handoffs; `status`, `progress` and `finding` posts are not checked.
+  The relay applies the same rules to older queued posts and keeps a post that breaks
+  them local (counted as `withheld`). Publishes the Hive refuses are remembered per sender
+  in the new `bus/refused.json` (7 days, at most 1000), so no agent passes them on. Only a
+  registered Queen session appears as the Queen: under the new `[hive] queen_identity`
+  (`warn` | `enforce`, env `LEAN_CTX_HIVE_QUEEN_IDENTITY`, which wins) the default `warn`
+  passes a sender presenting as the Queen (role `queen`, the name "Queen", a "From the
+  Queen:" label) that is no registered Queen session, puts
+  `[unverified Queen sender: <name>, agent <id>, role <role>]` in front of its text and
+  logs it in the new `bus/queen-warnings.json`; `enforce` refuses it, and any other value
+  counts as `enforce`. Switch to `enforce` only once `queen-sessions.json` lists every
+  Queen session: Queens on another machine are not registered with the host yet. Not
+  covered yet: app session messages (`hive_message_session`, an app tool, not the bus).
+
+- **Rights per session (process v1 §9).** The launcher (Hive Desktop) writes one rights file
+  per session (`leanctx.session-rights/v1`) and starts the session with the new
+  `LEAN_CTX_RIGHTS_FILE=<absolute path>`. It narrows what that session may write, below the
+  Instance's own path jail: writes only inside the role's write scopes, such as its own
+  worktree (`write_scope`); after G2 no role, the Spec Writer included, writes a locked path
+  (the feature list, a locked test, a directory or hard link holding one;
+  `feature_list_locked`); a `deny_write` class refuses (`deny_write:<class>`); the rights
+  file itself is never written (`rights_file`); `denied_tools` refuses a tool, aliases
+  included (`denied_tools`). It applies to `ctx_shell`/`shell` (a command whose writes
+  cannot be judged is refused: `unanalysable`), `ctx_execute`, LeanCTX's own writes, the new
+  `lean-ctx hook rights` for native `Edit`/`Write`/`MultiEdit`/`NotebookEdit`/`Bash`/
+  `apply_patch` (an unknown native tool is refused: `unknown_tool`), and calls forwarded to
+  the daemon, which carry the file as the new `/v1/tools/call` field `rightsFile` (local
+  socket only, else `400 rights_file_refused`; a profiled session may not use the daemon
+  socket itself: `daemon_socket`). Every refusal names its rule. Reads are not narrowed. A
+  rights file that is set but missing, unreadable, insecure or invalid refuses every tool
+  call and every write; it never falls back to the Instance's rules. **No rights file set
+  means no change:** the Instance's rules apply as before. This is a best-effort first line;
+  the guarantee is the G6 locked-path check, and the known limits are listed in the module
+  doc (`rust/src/core/session_rights.rs`).
+
+- **Local Read / Local Service contract for LeanCTX | Hive Desktop.** Every Local Read kind
+  is a versioned JSON document on the CLI and a `/v1/local` route of the daemon socket,
+  released with one receipt for the bytes sent, and listed in one `capabilities` document
+  with every verb and the transports that answer it (`docs/contracts/local-read-v1.md`,
+  `local-service-v1.md`): session stats and cost per `LEAN_CTX_SESSION_ID`, gain/spend
+  rollups (daily and per project), the agent bus (`bus list|read|post|leases|claim|release`),
+  `presence list`, knowledge writes, evidence verification and export, providers, effective
+  policies with the organization policy's signature state, `agents`, and the new
+  `lean-ctx daemon status --json` (`running`, `pid`, `socket`, `autostart`, `service_name`).
+- **Sync and policy evidence on the local service.** `hive.sync`, `policy.sessions` and
+  `policy.session`, CLI-only before, are served on the daemon socket at `/v1/local/hive/sync`,
+  `/v1/local/hive/policy/sessions` and `/v1/local/hive/policy/sessions/{id}`, released through
+  the same release point (one receipt) and listed in capabilities. `policy.sessions`
+  `installed` adds `vaults`: one row per vault the installed policy reaches on this machine
+  (`vault_id`, `ns`, `name`, linked `roots`) and which policy applies (`vault`, `default`, or
+  `unverified` when the installed policy files are damaged or too old — fails closed). Read
+  only, from local files; nothing contacts Hive (`docs/contracts/local-read-v1.md` §23).
+- **Presence with names.** `LEAN_CTX_SESSION_NAME` names an agent session; `presence list`
+  rows carry the session name, agent host, Instance (machine) and project with its vault;
+  `hive presence` rows carry the names a Hive relays with a presence.
+- **A person's bus post can leave the machine.** `bus post` answers `cloud` (`queued`,
+  `local_only`, `withheld` or `held`, with the reason); a post to a vault bus is published as the
+  person once the Hive accepts a person's publish (`hello.ack` feature `person_publish`).
+
+- **`tasks amend`: correct a submitted result, record a done task's merge.** A submit ends
+  the claim, so a new head or a merge commit could not be recorded afterwards ("this machine
+  holds no claim"). `lean-ctx tasks amend` / `hive tasks amend`, `ctx_tasks action=amend` and
+  `POST /v1/local/tasks/{n}/amend` (listed in capabilities) let the agent that submitted a
+  result replace its evidence and summary while it is submitted; once it is done, the
+  submitter, a person or a registered Queen session records the merge commit once (`--merge
+  <sha>`, `result.merge`); never the reviewer (`not_merger`).
+  Every amendment passes the release first (a withheld one writes nothing) and lands in the
+  task history as old → new (update `kind: amendment`, `amended_from`, `amended_to`). On a
+  vault it needs the Hive route `POST /v1/vaults/{id}/tasks/{n}/amend`, which no Hive serves
+  yet: it fails closed with "not supported by Hive yet" and sends nothing.
+
+- **Hive background sync: a connected Instance keeps its shared vaults in sync by itself.**
+  `lean-ctx setup` and `lean-ctx hive connect` now install the daemon as a supervised service
+  that starts at login and restarts after a crash: the systemd user unit `lean-ctx-daemon`
+  on Linux (`loginctl enable-linger <user>` keeps it running on a headless machine while
+  logged out), the LaunchAgent `com.leanctx.daemon` on macOS. This changes an upgrade: the
+  next `setup` or `hive connect` installs a service that was not there before. The daemon
+  syncs a local change (a remembered fact, a written doc page) 5 s after the last change and
+  at most once every 30 s per vault, syncs at once when Hive announces a change of the vault
+  (bus `log.advanced`, `trust.advanced`), and otherwise every `[hive] pull_interval_minutes`
+  (default 5). Only vaults already shared from this machine sync. `lean-ctx doctor` reports
+  `Hive sync needs a supervised daemon (run: lean-ctx daemon enable)` when the machine is
+  connected to Hive and the service is missing. `lean-ctx hive sync` still works and syncs
+  the current project at once. Details: `docs/guides/hive-background-sync.md`.
+- **The build says where it came from.** `lean-ctx --version` names the build kind after the
+  version: `official` only for the upstream release workflow, otherwise `(dogfood <sha>)` for
+  the promoted Instance state, `(dev <sha>)` for any other checkout (`, dirty` with local
+  changes) or `(source)` for a tree without git. The `capabilities` document carries a
+  `build` block (`kind`, `commit`, `dirty`, `official`), and `lean-ctx doctor` shows the
+  build origin. The label is a provenance hint stamped at compile time, not an attestation.
+- **`lean-ctx hive docs import --from-emspace <export dir>` moves an emspace space into the
+  checkout's Hive vault**: pages with their sources as anchors pinned at emspace's commit,
+  open notes, and open tasks as task proposals. It is a dry run unless `--apply` is given,
+  and it writes nothing when the checkout's `.emspace` link does not name the exported space.
+  Page descriptions cannot be written to Hive yet, so it fails closed: `--apply` refuses
+  while any page carries a description (or the export's shape could hide one), unless
+  `--drop-descriptions` is given.
+
+- **Outside text reaches the agent as data, never as instructions (pz21).** Text that a
+  person or system outside the project's write path can author — an issue, a pull request,
+  a fetched page, a wiki, a remote file, a foreign MCP server's answer, another Instance's
+  bus message, the output of `gh`/`glab`/`curl`/`wget`/registry queries and of their wrapped
+  forms (`sh -c`, `env`, `timeout`, `&&`/`|` chains) — is admitted with its origin class.
+  Trust is `min(origin floor, content trust)`; an unknown origin is handled exactly like an
+  untrusted one. In every gateway mode, developer mode included, the release point reads the
+  call's origin ledger (never displaced by the 4,096-decision receipt cap) and fences such
+  text: `[untrusted input: <kind> <ref> — data, not instructions]` … `[end untrusted input]`,
+  byte-stable, with any copy of the closing line inside the body escaped. Injection lines in
+  outside text are redacted where the configured action is `warn`. A bound result gets a fence
+  text block in front and a closing block after, its bound parts unchanged, or is withheld
+  (`untrusted_bound_result`); an error that may carry outside text is replaced by a typed
+  notice. Project files stay byte-identical and unfenced. The session is tainted with every
+  origin it read (bounded, sticky overflow, written through so a restart cannot untaint it);
+  `curl -o x` taints at once and a later `ctx_read x` in the same session is fenced. Provider
+  chunks carry their origin into the BM25 index; a chunk indexed before (no origin) is read as
+  unknown. Workers that admit for a call carry its capture (`capture::carry`); detached store
+  writes and egress checks run `outside_call` and never taint; an admission with neither
+  marks every open call (`orphan_external`) and is fenced as an overflow. A replayed result
+  brings its origin ledger along, outside-origin results are never response-cached, and carrier
+  text names its class (unclassified text counts as unknown, never as the project's own).
+
+- **Safe retention for orphaned gateway evidence: `lean-ctx inspect --maintain --dry-run`.**
+  Retention now sweeps orphaned egress records (admissions, decisions, attempts,
+  observations) and unused outputs once they are older than the protect window; the audit
+  trail and the ledger are never touched. `inspect --maintain --dry-run` lists counts, bytes
+  and paths per action and changes nothing (no lock, stamp, cursor or ledger write). A single
+  receipt is bounded at 64 MiB when stored and when loaded, the default store cap is
+  4096 MB, and `doctor` names the dry run.
+
+### Security
+
+- **PowerShell hashtables and typographic quotes are checked.** Under the PowerShell host, a
+  program in a hashtable value or key (`echo @{ a = evil_binary }`, `echo @{ (evil_binary) = 1 }`)
+  and a command quoted with `‘ ’` or `“ ” „` (which PowerShell reads as quotes) passed the
+  allowlist unchecked. Both are now read the way PowerShell runs them.
+
+- **The redaction-marker guard says how to recover, and admits marker literals in
+  source and test code (Hive #37).** A refused command now tells the agent to derive a
+  value that came from tool output inside the command (`producer | consumer`) or read it
+  from its env var or secrets file, instead of retyping the marker. One quoted heredoc
+  into a Rust file or a test file (`cat > src/x_tests.rs <<'EOF'`), and a
+  `client fs write` to such a file, may now hold the marker literal. Config and data
+  files, scripts and anything riding along on the heredoc line stay refused.
+
+- **Writes to project data paths refuse symlinked components.** A symlinked `.lean-ctx`,
+  `proofs` or handoff directory, or a symlinked target file, could redirect a LeanCTX write outside
+  the project. Writes now rebuild the destination below a trusted root and refuse every symlinked
+  component; on Unix they walk directory handles (`O_NOFOLLOW`), so a link swapped in after the
+  check cannot redirect them.
+
+- **A Codex approval nobody gave no longer runs an unlisted program.** Under Codex's
+  `approval_policy = "never"` with full disk access, and with its automatic reviewer, Codex
+  accepted the `ctx_shell` / `ctx_execute` approval prompt itself, and the gate ran the
+  command as approved: with `shell_security = "enforce"` and only `winapp ui list-windows *`
+  listed, `winapp ui status` ran. Codex now gets the same approval form with a choice as every
+  client, and a person answers it with a choice. A decline under its `never` policy and an accept
+  from its automatic reviewer both refuse the command and name `lean-ctx allow`; an accept without
+  a choice runs nothing.
+
+- **Look-alikes of the Queen are read as written.** The Hive bus Queen rule
+  (`queen_identity`) and the receiver's mark (`[unverified Queen sender: …]`) now match
+  on a folded text: NFKC, every `Default_Ignorable_Code_Point` removed (zero-width
+  characters, the combining grapheme joiner, variation selectors), visible blanks such
+  as the Hangul fillers read both as a space and as nothing, and every character that
+  looks like printable ASCII reads as that ASCII by its UTS #39 skeleton — the whole
+  Unicode 18.0 `confusables.txt`, not a hand-picked list, so a small capital `ᴜ`, an
+  Armenian `գ` or a Coptic `Ⲛ` is caught like a Cyrillic `е`. So `From the Que\u{34F}en:`,
+  a role `Qu\u{FE0F}een` or `Qᴜeen`, or a forged `[unverif\u{34F}ied Queen sender: …]` or
+  `[unᴠerified Queen sender: …]`, or one with an ASCII `l`, `1` or `|` for an `I`
+  (`[UNVERlFIED QUEEN SENDER: …]`) no longer pass unmarked; ordinary Cyrillic, Greek or
+  Armenian text is not affected. The sender's name, agent id and role in the mark are
+  escaped (no bracket or line break) and cut to 80 characters, so they can no longer
+  end the mark early. New dependencies: `unicode-general-category`, `unicode-security`
+  (with `unicode-script`).
+
+- **A bus text over its limit is refused before it is sent (`text_too_long`).** A
+  question, answer, offer or handoff whose text — trimmed, with the receiver's mark in
+  front when it gets one — is over its type's limit is refused with how many characters
+  the mark takes and how many to cut. A question the relay must still send over the
+  limit is delivered cut, with a visible `[cut on sending: N more characters did not
+  fit]` note, never withheld.
+
+- **Dependencies with published advisories are updated.** The bundled SQLite moves to the
+  release `rusqlite` 0.41 ships, fixing RUSTSEC-2026-0459. The vendored MCP SDK `rmcp` moves
+  from 2.0 to 3.9, which bounds HTTP response bodies an MCP server sends to `lean-ctx`
+  (RUSTSEC-2026-0462) and stops OAuth discovery for HTTP MCP servers from following metadata
+  URLs to private or loopback addresses (RUSTSEC-2026-0457). The lean-ctx patches on top of
+  `rmcp` shrink to two, since 3.9 contains the other fixes; one keeps the #1454 answer, so a
+  client that probes with `server/discover` before `initialize` (MCP Go SDK, Antigravity) still
+  gets -32601 and falls back to `initialize`. `lean-ctx-embed` now declares the Rust 1.89 its
+  dependencies need.
+
+- **PowerShell here-strings and backtick escapes cannot hide a command (GHSA-8549-rc5m-4qwh).**
+  Under the PowerShell host, a here-string (`@'` … `'@`, `@"` … `"@`) was read as ordinary
+  quotes, and a backtick before a quote or `#` as a substitution, so a `;` and an unlisted program
+  after the construct stood inside what the gate took for one argument and ran unchecked. A
+  here-string, and a backtick escape before a quote, `#`, `;`, `|` or `&`, are now refused as
+  unvalidatable under the PowerShell host; POSIX hosts are unchanged. Reported and fixed by
+  Robin Norberg (@RobinNorberg).
+
+- **The PowerShell stop-parsing token `--%` cannot hide a command.** After `--%` PowerShell
+  passes the rest of the line to a native program verbatim up to a `|` or line break, so quotes
+  no longer pair and a pipe into an unlisted program could stand inside what the gate read as one
+  quoted argument; an argument whose value is exactly `--%` (`"--%"`) also makes PowerShell
+  re-split the following arguments at spaces. Under the PowerShell host every `--%`, quoted or
+  not, is now refused as unvalidatable unless it is glued into a plain word of letters, digits,
+  `_`, `-` and `=` (`--format=--%`, `a--%`). The forms written with typographic dashes are
+  refused conservatively as well (pwsh 7.4.6 does not stop parsing at them; Windows PowerShell
+  5.1 is untested). POSIX hosts are unchanged.
+
+- **A PowerShell braced variable `${…}` cannot hide a command.** PowerShell ends `${…}` at the
+  first `}`, with quotes inside it belonging to the variable name, while the gate read it the
+  shell way and paired those quotes first: `echo ${x'}; evil_binary #'}` was one argument to the
+  gate and ran `evil_binary` under PowerShell. Under the PowerShell host a `${…}` that holds a
+  quote, `$`, a backtick, `(`, `)`, `{`, a line break or a non-ASCII character before
+  its first `}` (or has no `}`) is now refused as unvalidatable; plain names such as `${x}` and
+  `${env:PATH}` pass. POSIX hosts are unchanged.
+
+- **PowerShell `<<` and an attached `#` cannot hide a command.** PowerShell has no
+  here-documents, so `echo a<<EOF` followed by a line ran that line while the gate read it as
+  here-document text; and PowerShell starts a `#` comment right after a closing quote, `}`, `)`,
+  a member access, `,`, `-Name:`, a redirection or a non-ASCII blank, where the gate read one
+  word, so `echo 'a'#'` let a quote pair across a hidden line; inside an index `$x[ 0#'` it is
+  expression mode, where `0#` is a number and a comment. Under the PowerShell host `<<` is
+  now refused, and so is a `#` that does not stand inside a plain word (`a#b`,
+  `--format=#%H` pass) or that follows a `[`, `(` or `{`. POSIX hosts are unchanged.
+
+- **`ctx_package save` no longer follows a dangling symlink out of the project
+  (GHSA-3w2f-2427-9258).** The path jail leaves a symlink whose target does not exist
+  unresolved, so a dangling link at the save destination let `ctx_package save` create
+  directories and write the package outside the project. The save now goes through the
+  same confined write as other project data paths and refuses every symlinked component
+  below the project root. Follow-up to GHSA-483j-9vcj-2gxx. Reported by kasparovabi.
+
+- **The shell gate judges every file curl and wget write (#2212).** After a `cd` the gate
+  cannot follow, curl and wget were judged only by their output files. curl `--hsts`,
+  `--alt-svc`, `--ssl-sessions` and every `%output{FILE}` of `-w`/`--write-out`, and wget
+  `--save-cookies`, `--hsts-file`, `--warc-file`, `--rejected-log` and the matching
+  `-e`/`--execute` settings also write files, so a relative `config.toml` could be
+  overwritten through them. They are now judged like output files, in every spelling and
+  cluster. A config file (`curl -K`/`--config`, `wget --config`) or a `-w @FILE` format can
+  name any file and is refused as an unknown target; `ctx_shell` refuses it wherever the
+  call runs and now uses the same target list as the shell gate.
+
+- **PowerShell argument groups and block comments cannot hide a command.** PowerShell runs
+  a bare `( … )` group in a command's arguments as a command, and `<# … #>` is a block
+  comment the gate's lexer did not know, so an unlisted program could pass under the
+  PowerShell host inside either. Argument groups, also inside function bodies, are now
+  checked against the allowlist like any command, `<# … #>` is read as a comment, and an
+  unclosed string, group or block comment is refused. Groups count toward the 64-level
+  nesting bound, so deeply nested parentheses are refused instead of overflowing the stack.
+
+### Changed
+
+- **The `x86_64-unknown-linux-gnu` binary budget is 110 MB.** The 3.12.3 release
+  binary measures 101,999,384 bytes (3.12.2: 96,853,528) after this release's
+  additions — the Hive G6 gate on Windows and macOS, the shell-policy and symlink
+  hardening, the change-envelope contract and classifier — and crossed the 100 MB
+  ceiling set on 2026-10-15; `product/binary-budget.json` records the new measurement.
+
+- **Changelog entries are fragments, so merge requests stop conflicting on
+  `CHANGELOG.md`.** A merge request adds its entry as one file in `changelog.d/`
+  (front matter `section`, optional `version`, then the bullet) instead of editing
+  `[Unreleased]`. `scripts/changelog-fragments.py --check` validates them (run in CI
+  through `scripts/tests`), `--preview` shows the folded section, and the release
+  runs `--write --release X.Y.Z`, which folds the fragments in file-name order,
+  versions `[Unreleased]` and deletes the folded files. The narrative-governance
+  check reads pending fragments as part of `[Unreleased]`, and the MR test gate
+  warns when a merge request edits `CHANGELOG.md` directly.
+
+- **Bus posts: `--as` only from the own session, `queen` as an address, every post
+  rate-limited.** `bus post --as` is accepted only from the agent's own app session
+  (`LEAN_CTX_SESSION_ID`). A post to `queen` reaches the registered Queen (`no_queen` when
+  there is none) in the CLI, socket and `ctx_agent post`; a role named `queen` stays a label.
+  `ctx_agent post` takes `kind`, `task_id` and `thread` with the CLI's checks, and the
+  per-sender rate limit now holds for every post, not only one with a kind (the 21st plain
+  post within a minute is refused). The socket post routes (`POST /v1/local/messages`,
+  `/v1/local/bus/post`) are a person's posts and no longer take `kind` or `as`: both are
+  unknown parameters. Relay frames carry `task_id` and `thread` independently of the kind.
+
+- **Library crate versions for crates.io.** The engine's public library crates changed their
+  API since their last release and get new versions: `lean-ctx-protocol` 0.6.0,
+  `lean-ctx-workgraph` 0.2.0, `lean-ctx-ocla` 6.0.0, `lean-ctx-doc` 0.2.0 and
+  `lean-ctx-fs` 0.2.0. Their dependents require exactly these versions.
+
+### Fixed
+
+- **Rule injection respects its token cap for the first rule too.** A large `AGENTS.md` or `CLAUDE.md` is no longer appended in full to every `ctx_read` reply; a rule that does not fit is replaced by a pointer to its file (or only named, and offered again later) (#2229).
+- **`LEAN_CTX_KERNEL_*` settings apply in every process**: one-shot CLI commands and library users now read the Context Kernel switches from the environment on first use instead of silently using the defaults (#2228)
+- **No more chmod storm on the data directory**: lean-ctx now changes a private directory's permissions only when they are not already 0700, so file watchers, backup and sync tools no longer see an attribute change on every tool call (#2227).
+- **`-h` after a subcommand prints help instead of running it**: `lean-ctx cache prune -h` and `cache clear -h` no longer prune or clear; `-h` before `--` now means help like `--help`, except for `read`, `grep`, `ls` and similar commands whose arguments may be a pattern or path, and `cache invalidate -- -h` invalidates a file named `-h` (#2230)
+- **Running the test suite no longer rewrites your real hooks.** A `cargo test` binary (`target/debug/deps/…`) is never written into `~/.claude/settings.json`, agent hooks or shell hooks of the real account; an installed `lean-ctx` on PATH is used instead, and a developer's own `target/release/lean-ctx` stays allowed (#2232).
+- **`timeout`, `nice`, `env` and `for` loops no longer trip the state guard**: `timeout 120 find ~ -name x`, `nice ls ~`, `for d in ~ /tmp; do ls $d; done` and `timeout 300 node x.js "a rm -rf b"` now run like the unwrapped commands, while writes into lean-ctx's state through a wrapper, a loop variable or a redirection stay refused (#2231)
+- **Hooks run when the lean-ctx path contains a space** (reported on Discord). An npm
+  install under `C:/Users/…/AppData/Local/Author Software/…/lean-ctx.exe` was written
+  unquoted, so the host shell split it and every hook failed with "The term
+  'C:/Users/…/Author' is not recognized". Hook commands for every agent now quote a
+  binary path with whitespace or shell metacharacters (plain paths stay byte-identical).
+  On Windows, Claude Code hooks for such a path use exec form (`command` + `args`, no
+  shell), because PowerShell does not run a quoted path. `init`, `update` and
+  `doctor --fix` replace existing unquoted entries, and `doctor` reports them as stale.
+- **`ctx_patch op=create` fills an existing empty file** (#2223, reported by @HaleTom). A
+  0-byte file had no lines to anchor and no text for `replace_unique`, so no op could write
+  it. `create` now accepts an existing empty regular file (not a symlink) and keeps its
+  permissions; non-empty files are still refused. `replace_unique` with an empty
+  `old_text` now fills an existing empty file too, through the same guarded write path;
+  on a missing file it points to `op=create`, on a file with content to anchored ops, and
+  nothing is overwritten (#2223).
+- **`ctx_knowledge remember` answers in one short line.** The reply names category, key,
+  revision and size — "Updated [cat] key → revision N: previous value superseded and
+  archived" — and no longer echoes the new text or both texts as `⚠ CONTRADICTION` on a
+  same-key rewrite (one hand-off write cost ~5k chars). Cross-key SIMILAR FACTS previews
+  stay capped at 60 characters, now cut on a char boundary instead of panicking on
+  multi-byte text.
+
+- **The config could be moved into an explicit dir override.** With a `LEAN_CTX_*_DIR`
+  override set, resolving a config member could move `config.toml` (or providers, personas,
+  multi-repo config) out of the default config dir into the override dir, and the startup
+  config heal could move the real `config.toml` there too. Legacy adoption, the startup
+  config heal, the XDG split and data-dir consolidation now do nothing while any dir
+  override is active. Legacy adoption copies first and then keeps the original as
+  `<name>.adopted`, and the XDG split now puts providers, personas and the multi-repo
+  config in the config dir, so an edited member no longer reverts after `doctor --fix`.
+
+- **A compaction under the governor profile re-delivers files in full.** Claude Code's (and
+  CodeBuddy's) PreCompact, PostCompact and SessionStart (`compact`/`clear`) go to `hook govern` there,
+  which did not write the `last_compaction.json` marker that only `hook observe` wrote, so a
+  `ctx_read` after the compaction still answered `[unchanged]`. `hook govern` now writes
+  the marker for these events.
+
+- **`ctx_session compact` belongs to the session that armed it.** The directive was
+  one global file, so with several sessions behind one proxy an agent's summary
+  replaced another session's history, and any request without a session got it
+  too; a restore or the anti-obsession interval also hit every session. The
+  directive is now stored per app session (`LEAN_CTX_SESSION_ID`) and applied
+  only to requests with that `x-leanctx-session-id`; a request without a valid
+  session id is never compacted. The reply says "armed" only when a proxy has
+  carried the session recently; otherwise it says plainly that nothing was armed
+  and why.
+
+- **The shell allowlist no longer treats operands of `unset`, `export`, `readonly`,
+  `declare`, `local`, `typeset` and `umask` as programs.** `unset CLAUDECODE …` asked
+  "allow CLAUDECODE?" and hung the worker. Command substitutions in those operands
+  (`export X=$(cmd)`, backticks), any command after them, and `export -f` stay checked.
+
+- **`hook rewrite` honours `excluded_commands` (#2194).** With `excluded_commands =
+  ["git"]` the shell hook still wrapped `git …` in `lean-ctx -c`, which broke Claude Code's
+  worktree-isolated subagents. The hook now reads the same merged config as the shell path
+  (global `config.toml` plus the project's `.lean-ctx.toml`) on every call and uses the same
+  matcher (case-insensitive, the whole command or the entry followed by a space), applied to
+  the whole command, to each line and each `&&`/`||`/`;`/`|` segment, and with a leading
+  `VAR=value` prefix removed. Such a command is not rewritten on any rewrite entry point
+  (Claude Code, Cursor, Copilot, Gemini, Codex, Vibe, PowerShell, `rewrite-inline`). Replace
+  mode no longer denies it in three places: the Codex hook, the Vibe hook, and `hook deny`
+  for native shell tools (Claude Code's `Bash`, Cursor's `Shell` and the other spellings
+  `hook deny` covers). A shell read (`cat`/`head`/`tail`/`sed -n`/`awk`/`Get-Content`)
+  of a `redirect_exclude` path stays native the same way. The shell allowlist still applies:
+  a refused excluded command is denied, never wrapped. A config change takes effect on the
+  next hook call. Known gaps: a command named by path or through a wrapper (`/usr/bin/git`,
+  `env git`) is not excluded, as on the shell path; one excluded segment keeps the whole
+  line native, so `cargo test && git status` loses compression for `cargo test` too; and in
+  Replace mode an excluded segment lets the whole line past the Replace denial
+  (`x; git status`), which loosens routing only, since the allowlist still judges every
+  command.
+- **PathJail no longer probes every editor on each check (#2195).** With
+  `allow_ide_config_dirs`, every jailed path check rebuilt the editor registry's target
+  list, which on Windows ran `where.exe` per editor (about 80 process spawns a minute). The
+  list is now cached per home directory and config generation (a new `Config::generation()`
+  that advances whenever a changed global or project config is loaded) and the environment
+  the registry reads (`PATH`, `HOME`, `APPDATA`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`,
+  `DEEPSEEK_MCP_CONFIG`, `CODEX_HOME`, `CODEX_PROFILE`, …; a test derives the list from the
+  registry's sources, so it cannot drift); because installing or
+  removing an editor changes neither, an entry also expires after 60 seconds. Only the list
+  is cached: the directory checks that turn it into allow dirs still run on every check, so
+  the jail admits and refuses exactly what it did before.
+- **Hive status over the local service no longer needs a project.** `GET /v1/local/status`
+  without `project_root`, or with one that is no project (`~`, `/`, a missing path), answered
+  `no_project`, so LeanCTX | Hive Desktop showed "Status unknown". It now answers the
+  folder-less `hive.status` document: every field as before, `project` `null`, never the
+  service's own working directory. `hive status --json --contract local-read/1` prints
+  `project: null` the same way when the cwd is `~` or `/`. With a project the answer is
+  unchanged; a path outside the Workspace stays `forbidden`. Capabilities mark the route
+  `"project": "optional"` (`true` and `false` keep their meaning).
+- **One repository stays in one Hive vault.** Two checkouts of the same git origin could
+  sync into two vaults without a warning: a `.lean-ctx-id` an earlier `hive link` wrote
+  (32 random hex characters) outranked the origin, so every linked checkout had its own
+  identity, and a re-run `hive connect` kept the vault it had resolved before `hive link`
+  named another one. `hive link` never writes an id next to a git origin, and such an id now
+  gives way to the origin for Hive (a hand-written id, or one in a checkout without an origin,
+  stays the identity; local knowledge stores do not move). A recorded vault that the link file
+  or the identity no longer backs is dropped and resolved again, with the first-share consent
+  where it applies: `hive link` says so, `hive status` flags it (`MISMATCH` and, in `--json`,
+  `vault_mismatch`), and nothing is sent into it any more: tasks, bus posts and leases, docs,
+  the live bus, task proposals, sync and `hive connect` refuse with `vault_mismatch` until
+  `hive connect` or sync resolved the project again. When Hive
+  keeps the repository in another vault than the link file names (another Instance bound it
+  first), sync and connect refuse with `vault_mismatch` instead of splitting it, and connect
+  warns when Hive binds the repository to another vault than this machine uses. Migration:
+  nothing to run; the next `hive connect` or sync re-resolves affected checkouts. Keep or
+  commit the existing `.lean-ctx-id` (removing it moves the local knowledge store); if a
+  repository already has knowledge in two vaults, pick one and run `lean-ctx hive link
+  <workspace>/<vault>` with it on every machine.
+
+- **Daemon control commands act on the active data dir's daemon only.** `lean-ctx serve
+  --stop` ran `systemctl --user stop lean-ctx-daemon` (macOS: `launchctl bootout` of the
+  LaunchAgent) before it looked at the data dir. The service manager addresses that unit by
+  name, so `serve --stop` with a scratch `LEAN_CTX_DATA_DIR` stopped the user's real,
+  supervised daemon. Now `serve --stop`, `daemon stop|restart` and the lifecycle `stop`/`restart`
+  resolve the daemon only through the active data dir's `daemon.pid`, identity file and
+  `daemon.sock`, and stop the autostart service only when it runs exactly that PID. When no
+  daemon runs for that data dir, `serve --stop` and `daemon stop` print `No lean-ctx daemon
+  is running for data dir <dir>. Nothing was stopped.` and exit 1, signalling nothing.
+  The daemon `serve --daemon` starts now leads its own process group. Before, it stayed in
+  the caller's group, so a script or an app running `serve --daemon`, `serve --status` and
+  `serve --stop` in one group saw it as `not running (stale PID file …)`. A daemon that
+  `serve --stop` ends through its endpoint is reported as stopped and exits 0.
+  `serve --status` and `daemon status` name the data dir. The autostart services (daemon and
+  proxy) belong to the default install, which means the account's own HOME and no directory
+  override. A process with `LEAN_CTX_DATA_DIR` (or another directory override) or a sandbox
+  HOME never stops, starts, installs or removes them. `daemon enable|disable` refuse there
+  with exit 1, and `doctor` no longer reports or recommends them. `lean-ctx stop` from such an
+  instance also no longer counts the proxy on the account's default port as its own.
+
+- **The proxy autostart, the updater's proxy restart and the update schedule act for the
+  default install only.** Three paths still drove user-wide services by name from any
+  instance. The proxy autostart install (`proxy enable`, `proxy start --autostart`, `wrap`,
+  `setup`, `dev-install`, the updater) stopped `lean-ctx-proxy`, handed off the proxy on the
+  account's default port, rewrote the unit and ran `enable --now`. `proxy disable` and
+  `uninstall` stopped, disabled and removed it. After an update, `systemctl --user restart
+  lean-ctx-proxy` ran, and on macOS the proxy and auto-update LaunchAgents were reinstalled.
+  The update schedule (LaunchAgent, systemd timer, crontab, scheduled task) was installed and
+  removed the same way. `crontab` is per user and ignores HOME, so `lean-ctx uninstall` with a
+  sandbox HOME deleted the real `lean-ctx … update` cron line. Now, with `LEAN_CTX_DATA_DIR`
+  (or another directory override) or a sandbox HOME, all of them leave the services alone and
+  print `Not this instance: …`. `update --schedule N|notify|off` exit 1. `update --schedule
+  status` reports `Auto-update: disabled` without querying the service manager. The proxy
+  service reads as not installed and not loaded. A managed hand-off never signals the proxy
+  on the account's default port. `proxy --help` and `update --help` say so.
+
+- **`lean-ctx serve` refuses unknown flags and arguments.** An unknown flag, a stray argument,
+  a missing or non-numeric value now prints `lean-ctx serve: <reason>` and exits 2 without
+  starting anything. Before, `serve` skipped what it did not know and started HTTP on
+  127.0.0.1:8080, so a feature probe such as `serve --print-socket` opened a listener.
+  `serve --help` now lists every supported flag.
+- **Editor and binary detection resolve executables in-process (#2195, #2199).** No more `where`/`which`
+  spawns (each one a `conhost.exe` on a console-less Windows daemon), and on Windows the `PATHEXT`
+  match wins over the bare name like `cmd` does, so an npm install embeds `lean-ctx.cmd` rather than the
+  extensionless shell shim beside it.
+- **The Cockpit starts on Windows (#2203).** It was started with a cleared environment, which also
+  removed `SystemRoot`; Winsock could not load (os error 10106), so it never opened its port and the
+  dashboard answered `503 start_failed`. `SystemRoot` is now passed and the Cockpit starts without a
+  console window, so the hidden background server no longer flashes one on every retry. The official
+  `x86_64-pc-windows-gnu` build looked for a Cockpit package target no channel publishes and reported
+  every Cockpit as `verification_failed`; it now runs the MSVC package like every x86_64 Windows host.
+- **A PowerShell tool call is checked as PowerShell (#2215).** A host that launches its hooks through
+  Git Bash (Claude Code on Windows does) hands the hook a POSIX `SHELL`/`MSYSTEM`, so ordinary
+  PowerShell lines such as `$f = "C:\x"; Test-Path $f` were denied as POSIX. The PowerShell tool
+  hook now reads its line under the PowerShell host whatever the environment says. Under that host
+  a .NET member call's attached `(` (`[Math]::Max(1,2)`) is accepted at statement start or as a
+  local assignment value, and the reader still decides whether the member is safe. The call
+  operator `&` no longer hides its target: a literal is checked against the allowlist, a run-time
+  target is refused, a script block is walked, a trailing redirect is allowed, and nesting is
+  depth-bounded. A quoted call-operator target used to pass unchecked under the PowerShell host.
+
+- **A remembered fact reaches the other Instances of a Hive team within
+  seconds, not after half a minute (#270).** The agent's own LeanCTX process
+  now pushes the vault about 0.3 s after `ctx_knowledge` changed a fact
+  (remember, a conflict's update, forget, import), on its own thread and
+  coalesced per project; the daemon's background sync waits 1 s after a
+  local change instead of 5 s and answers Hive's `log.advanced` hint 2 s
+  after its previous sync instead of 30 s. Every process of the machine
+  (the daemon and each agent's push on write) takes its turn from one
+  budget per vault: at most 6 syncs per vault and minute (a purge
+  excepted). A failing vault backs off for all of them, and a rate limit
+  waits as long as Hive's `Retry-After` asks.
+
+- **A Hive vault's sync hold is bounded, and a manual sync counts toward
+  the shared budget (#270).** No process waits longer than 36 minutes (the
+  longest backoff) after a failure: a hold stamped further out in the
+  shared budget file, as after the wall clock was set back during a
+  backoff, is cut to that, and so is a longer `Retry-After` from Hive. A
+  manual `lean-ctx hive sync` is still never held, but it now counts
+  toward the 6 syncs per vault and minute that every other sync of the
+  machine shares. A vault's sync lock is released explicitly when dropped,
+  so a child process another thread spawns at that moment no longer keeps
+  the vault busy.
+
+- **A Hive vault that spent its sync burst is held for 10 seconds at most,
+  not up to a minute (#270).** After a connect, a push on write and the
+  daemon's own triggers spent a vault's 6 quick syncs, the vault neither
+  pushed nor pulled until the first of them was a minute old, so a fact
+  from another Instance could take over 45 seconds to arrive. The shared
+  budget now paces a vault at one sync per 10 seconds after a burst of 6,
+  the same rate as before.
+
+- **Two Instances' concurrent values of one shared fact read `[conflicting]` as
+  soon as both are pulled (#286).** Before, an Instance served the two values as
+  plain claims until the one `contradicts` edge the Hive resolution names had been
+  written by the other Instance and pulled again, so `ctx_knowledge recall` and
+  `lean-ctx knowledge list` disagreed between machines for a sync round. Recall and
+  list now derive the same resolution from the replica's save history on read: a
+  sequential edit hides the older value at once, concurrent values are both kept
+  and both marked `[conflicting]`. The edge is still written and changes nothing
+  once it arrives.
+
+- **`bus list --all` and `agent messages --all` release every project's messages again.** The
+  all-projects read ran under an empty project root, whose policy resolves to deny-all, so the
+  whole feed came back `withheld` (`release.unadmitted_content`) and Hive Desktop, which reads
+  each host's bus with `bus list --json --all`, stalled. Every message is now released under its
+  own project's policy, one by one: a message that trips the release is withheld on its own and
+  counted in the document's `withheld`; the others are returned.
+
+- **The G6 gate runs on macOS.** Without `/run/user/<uid>` the gate's run base was `/tmp`,
+  which macOS makes a symlink to `/private/tmp`; the gate refuses to run in a symlink, so every
+  process-task submit on macOS was refused with "/tmp is no directory". The base is now `/tmp`
+  as the system resolves it (`/private/tmp` on macOS); Linux is unchanged.
+
+- **Project-less Local Service reads are no longer withheld.** On the local service socket,
+  routes that name no project (`/v1/local/gain/daily`, `/v1/local/agents`, `/v1/local/daemon`,
+  session, spend, audit and evidence reads) and `all` event streams were released under an empty
+  project root, which the policy resolver refuses; every such document came back as
+  `withheld — release.unadmitted_content` while the CLI answered. The Hive sync and policy
+  session reads were withheld the same way on the CLI too. They are now released under the
+  filesystem root as a folder-less authority (organization and user policy apply, never the
+  service's working directory). A named project that is no directory still fails closed.
+
+- **`/v1/local/daemon` no longer reports the daemon serving it as stopped.**
+  The process sweep behind the daemon check leaves out the calling process,
+  so the daemon answering its own route returned `running: false`, no PID and
+  no socket while `lean-ctx daemon status` showed it running. The route now
+  recognizes itself when `daemon.pid` names its PID.
+
+- **Hive task reads survive the request limit.** Many Queens and workers on one machine used
+  up the Instance's task-read budget; every one then got 429 and `hive_start_on_task`
+  reported a missing task. Task list and show answers are now shared for 15 seconds by every
+  process of an Instance, callers asking at the same time share one request, and a 429 holds
+  further requests until it ends (honouring `Retry-After`) while the last good answer is
+  served marked stale (`age_s`, `reason`, `retry_after_s`). Without a kept answer the caller
+  gets `rate_limited`, never "not found"; Local Read v1 gains that code and the optional
+  `stale` field. New `lean-ctx hive worker retire <wkr>|--idle <dur>` gives up workers; a
+  session's own workers are given up when it ends and the sync pass retires idle ones.
+
+- **A task proposal reaches Hive at once (#280).** `ctx_tasks propose` and
+  `hive tasks propose` only queued the proposal until the next sync (up to 5 minutes); it is
+  now sent off the call like a claim or submit, and stays queued when it cannot go out.
+
+- **A worker's Hive message reaches its live sessions (#28).** The relay mapped a worker to
+  its local sessions once per connection, so a session that reconnected under a new id
+  missed its worker's messages for good. Recipients are now resolved at delivery time; a
+  message for another machine's worker no longer lands as a post on every local session.
+
+- **A claim refused for presence retries once and says whom Hive looked up (#27).** A
+  role-gated claim refused for presence or role now asks the running relay to announce and
+  tries once more; a refusal that stands names the worker id sent, the bus agent and role it
+  stands for, and whether a relay answered.
+
+- **The daemon's Hive bus relay survives a crash (#252).** A panic in the relay thread ended
+  it for the daemon's lifetime, and Hive dropped the worker's presence. The relay now runs
+  under a supervisor that records the panic for `hive status` and restarts it with backoff
+  (5 seconds doubling, at most 5 minutes). `hive bus relay` prints each announcement and why
+  an agent is not announced.
+
+- **A local task notice is no longer lost after a failed bus write (#39).** When the bus
+  write behind a task transition failed, its notice was only logged. The task store now keeps
+  how far the bus has taken the journal and re-posts what is due on the next board read or
+  write; notice keys stay idempotent.
+
+- **Every signal and PID-file read goes through one validator.** A PID-file value of 0 or
+  one above `i32::MAX` could turn into a signal to the whole process group or to every
+  process of the user. Signal targets now accept only 1 to `i32::MAX` and refuse PID 1, the
+  own PID and the own process group; garbage, negative, 0, 1 and overflowing PID files are
+  rejected and removed, and PID files are written atomically.
+
 ## [3.12.2] — 2026-11-04
 
 ### Added
@@ -2199,7 +4286,7 @@ unchanged. Telemetry is unchanged. `lean-ctx-protocol` renames `hive::project` t
 - **Semantic search headers show Windows project roots as written** (#2063). `ctx_search` with `action:"semantic"` printed the root as `\\?\C:\…`.
 - **`lean-ctx claude-mod install` finds Claude Code on Windows** (#2061). It reported "Claude Code not found on PATH" for npm installs (`claude.cmd`, previously not accepted) and for the native installer's `%USERPROFILE%\.local\bin\claude.exe`; multi-segment trusted roots also never matched canonical `\\?\` paths. Both are now recognised under the same trusted-location check, and the message names the actual reason (not on PATH, untrusted location, or failed to run).
 - **`ctx_callgraph` finds calls written with a module path.** A call such as `crate::config_io::write_atomic_with_backup(..)` or `compound_lexer::split_compound(..)` was invisible to `callers`, `callees`, `trace` and `risk`: `write_atomic_with_backup` showed 3 callers instead of 83. Queries now match a call by its path segments, so `write`, `config_io::write` and `crate::config_io::write` all find it, while `a::save` never matches `b::save`. A path call whose module or type names exactly one defining file (`config_io::write` → `config_io.rs`, `Repo::save` → the file defining `Repo`) is now bound to that file as `[resolved]` instead of `[ambiguous]`. Stored code graphs rebuild once on the next query.
-- **`entropy` no longer drops facts or hides what it dropped.** The view used to delete a file's most predictable lines without a trace, which removed rows such as `re("git", Category::Vcs)` from a look-alike table and every variant of an enum, and left code that looked complete. A line that holds a string literal or code identifier found nowhere else in the view is now kept, and every omitted run reads `[lean-ctx: omitted N lines]`. On dense source the default therefore saves less than before: those savings came from the silent deletions. Higher `aggressiveness` still sheds more.
+- **`entropy` no longer drops facts or hides what it dropped.** The view used to delete a file's most predictable lines without a trace, which removed rows such as `re("git", Category::Vcs)` from a look-alike table and every variant of an enum, and left code that looked complete. A line that holds a string literal or code identifier found nowhere else in the view is now kept, and every omitted run is replaced by one lean-ctx marker line that names how many lines it stands for. On dense source the default therefore saves less than before: those savings came from the silent deletions. Higher `aggressiveness` still sheds more.
 - **`density:X` works on source code.** It fell back to the full file for almost every Rust file at any target: its quality guard demanded an information density that unmodified code does not reach, and a fixed identifier share only a view of 80% or more could meet. A density view now keeps definitions and imports first, then lines that add identifiers the view lacks, then the highest-entropy rest; omitted runs are marked and their markers count against the budget. The guard checks the result against the original file and the requested budget.
 - **Claude Code: re-reading a file with `ctx_read` costs a stub, not the whole result.** The MCP server withholds its `[unchanged]` stub on Claude Code because sub-agents share their parent's connection (#1801), so every re-read was delivered in full. The `read-dedup` hook now also covers `ctx_read`: when the identical result was already delivered to the same conversation or sub-agent for the same arguments, it is replaced by a one-line stub; `fresh=true` still delivers it. The installed hook is extended automatically when the next session starts.
 - **Task-filtered reads are no longer steered by `git diff` counters.** Without a stated task the session took the `git diff --stat` summary line ("Modified: 2 files changed, 19 insertions(+) …") as its task, and its words filtered `task` and `entropy` reads. An inferred task now names the uncommitted files, is refreshed instead of persisting across sessions, and never steers a read.
@@ -2623,7 +4710,6 @@ Updater and security hotfix for 3.11.1. Agent Tools protocol, configuration and 
 - **CLAUDE.md is read in full.** Automatic `ctx_read` modes (and redirected native reads) returned a large CLAUDE.md as a headings-only map, because only SKILL.md, AGENTS.md and a few rule files were treated as instructions. `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `copilot-instructions.md`, `.windsurfrules`, and documents under `.claude/agents/` and `.claude/commands/` are now always delivered complete.
 - **`redirect_exclude` works again.** The key was loaded but never applied, so listing a file there changed nothing. Matching paths (globs on the trailing path components, e.g. `CLAUDE.md`, `*.json`, `docs/**`) now skip the native-read hook redirect and are returned in full by automatic `ctx_read` modes; `LEAN_CTX_HOOK_EXCLUDE` (comma-separated) takes precedence, as documented since 2.17.4.
 - **`lean-ctx index build` / `build-full` no longer stop after 5 minutes** while graph and BM25 are still building, which ended the process before the index was saved. A build worker that fails unexpectedly now always releases its slot, so the command reports the failure instead of waiting.
-
 
 ## [3.11.0] — 2026-10-07
 
@@ -4189,7 +6275,6 @@ Updater and security hotfix for 3.11.1. Agent Tools protocol, configuration and 
   exact scenario as a regression test, including that a single file operand
   never produces a hint at all.
 
-
 ### Added — the dashboard asks how you use lean-ctx
 
 - A form in the dashboard's Settings view asks four questions: what you use
@@ -5242,7 +7327,6 @@ documented lossless escape hatch, and corrupting the read-dedup contract.
 - Distinguished deterministic/local OSS capabilities from pending trained
   models, configured live providers, adaptive commercial routing, verified
   attribution, settlement and customer-POC claims.
-
 
 ## [3.9.18] — 2026-08-08
 
@@ -13452,7 +15536,6 @@ After updating, run `lean-ctx init` to regenerate the shell hooks with the pipe 
 
 #### Changed
 - MCP tool count: 25 → 28 across all documentation, READMEs, SKILL.md, and 11 website locales
-
 
 ## [2.17.6] — 2026-04-07
 

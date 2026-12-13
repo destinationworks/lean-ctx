@@ -1,4 +1,4 @@
-use chrono::Utc;
+use lean_ctx_time::UtcDateTime;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -15,7 +15,7 @@ use super::{
 use crate::core::a2a::message::{MessagePriority, PrivacyLevel};
 
 /// Role an MCP transport holds until `initialize` resolves the session role.
-const PLACEHOLDER_ROLE: &str = "context-engine";
+const PLACEHOLDER_ROLE: &str = super::types::ENGINE_PLACEHOLDER_ROLE;
 const WORKER_LEASE_EXPIRED: &str = "worker lease expired; register again before continuing";
 /// A live MCP connection without a recent tool call is idle, not gone: the
 /// worker lease governs collaboration slots, never transport presence.
@@ -74,7 +74,7 @@ const WAIT_RACY_MTIME: std::time::Duration = std::time::Duration::from_secs(3);
 /// How far before its registration an agent still receives broadcasts: the
 /// seconds a reconnect leaves between the old session's last read and the new
 /// one, with room to spare.
-const BROADCAST_GRACE: chrono::Duration = chrono::Duration::minutes(10);
+const BROADCAST_GRACE: lean_ctx_time::Duration = lean_ctx_time::Duration::minutes(10);
 
 /// A message `agent_id` has not read: addressed to it, or a broadcast posted
 /// after `floor` (the agent's registration less [`BROADCAST_GRACE`]), not its
@@ -85,8 +85,8 @@ fn unread_for(
     e: &ScratchpadEntry,
     agent_id: &str,
     project_root: Option<&str>,
-    now: chrono::DateTime<Utc>,
-    floor: Option<chrono::DateTime<Utc>>,
+    now: lean_ctx_time::UtcDateTime,
+    floor: Option<lean_ctx_time::UtcDateTime>,
 ) -> bool {
     !e.read_by.iter().any(|reader| reader == agent_id)
         && e.from_agent != agent_id
@@ -190,7 +190,7 @@ impl AgentRegistry {
             scratchpad: Vec::new(),
             logical_sessions: Vec::new(),
             logical_session_telemetry_seen: false,
-            updated_at: Utc::now(),
+            updated_at: UtcDateTime::now(),
         }
     }
 
@@ -250,7 +250,12 @@ impl AgentRegistry {
                 "agent {parent_id} is not registered by this process"
             ));
         }
-        let now = Utc::now();
+        let now = UtcDateTime::now();
+        let parent_client = self
+            .agents
+            .iter()
+            .find(|a| a.agent_id == parent_id)
+            .and_then(|parent| parent.transport.clone().or(parent.parent_client.clone()));
         if let Some(child) = self.agents.iter_mut().find(|a| {
             a.parent.as_deref() == Some(parent_id)
                 && a.role.as_deref() == Some(role)
@@ -259,12 +264,16 @@ impl AgentRegistry {
             child.last_active = now;
             child.status = AgentStatus::Active;
             child.project_root = project_root.to_string();
+            if parent_client.is_some() {
+                child.parent_client = parent_client;
+            }
             return Ok(child.agent_id.clone());
         }
         let agent_id = format!("{}-{}-{}", agent_type, pid, generate_short_id());
+        let agent_type = self.child_agent_type(agent_type, parent_id);
         self.agents.push(AgentEntry {
             agent_id: agent_id.clone(),
-            agent_type: agent_type.to_string(),
+            agent_type,
             role: Some(role.to_string()),
             project_root: project_root.to_string(),
             started_at: now,
@@ -274,18 +283,52 @@ impl AgentRegistry {
             durable_identity_id: None,
             status: AgentStatus::Active,
             status_message: None,
+            agent_status_message: None,
             transport: None,
             role_source: Some(RoleSource::Declared),
             parent: Some(parent_id.to_string()),
+            parent_client,
+            app_session_id: crate::core::activity::session_id_from_env(),
+            display_name: crate::core::activity::session_name_from_env(),
         });
         self.updated_at = now;
         crate::core::events::emit_agent_action(&agent_id, "register", None);
         Ok(agent_id)
     }
 
+    /// The agent type a subagent is recorded with: the one it named, or,
+    /// when it named none that says which app runs it (`subagent`,
+    /// `unknown`, `mcp`, empty), the app of the parent whose MCP connection
+    /// it shares, from the parent's handshake or the type the parent
+    /// declared (rc4-39: such a subagent was announced as `unknown`).
+    pub(crate) fn child_agent_type(&self, agent_type: &str, parent_id: &str) -> String {
+        let vague = |t: &str| {
+            let t = t.trim();
+            t.is_empty()
+                || ["subagent", "unknown", "mcp"]
+                    .iter()
+                    .any(|v| t.eq_ignore_ascii_case(v))
+        };
+        if !vague(agent_type) {
+            return agent_type.to_string();
+        }
+        self.agents
+            .iter()
+            .find(|a| a.agent_id == parent_id)
+            .and_then(|parent| {
+                parent
+                    .transport
+                    .as_ref()
+                    .map(|t| t.host.as_str())
+                    .filter(|host| !vague(host))
+                    .or_else(|| Some(parent.agent_type.as_str()).filter(|t| !vague(t)))
+            })
+            .map_or_else(|| agent_type.to_string(), str::to_string)
+    }
+
     /// The oldest broadcast `agent_id` still receives: its registration less
     /// [`BROADCAST_GRACE`]; `None` (all) for an id the registry doesn't know.
-    fn broadcast_floor(&self, agent_id: &str) -> Option<chrono::DateTime<Utc>> {
+    fn broadcast_floor(&self, agent_id: &str) -> Option<lean_ctx_time::UtcDateTime> {
         self.agents
             .iter()
             .find(|a| a.agent_id == agent_id)
@@ -304,6 +347,18 @@ impl AgentRegistry {
                 && a.process_identity.is_some()
                 && a.process_identity == identity
         })
+    }
+
+    /// Set the display name of `agent_id` (a re-register takes over the new
+    /// one); `false` when no such agent is known.
+    pub fn set_display_name(&mut self, agent_id: &str, name: &str) -> bool {
+        match self.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+            Some(agent) => {
+                agent.display_name = Some(name.to_owned());
+                true
+            }
+            None => false,
+        }
     }
 
     /// The declared role of `agent_id`, if it has one.
@@ -376,7 +431,7 @@ impl AgentRegistry {
                 )?;
             }
             let existing = &mut self.agents[existing_index];
-            existing.last_active = Utc::now();
+            existing.last_active = UtcDateTime::now();
             existing.status = AgentStatus::Active;
             if existing.status_message.as_deref() == Some(TRANSPORT_IDLE) {
                 existing.status_message = None;
@@ -412,7 +467,13 @@ impl AgentRegistry {
             if existing.durable_identity_id.is_none() {
                 existing.durable_identity_id = durable_identity_id.map(str::to_string);
             }
-            return Ok(existing.agent_id.clone());
+            if existing.app_session_id.is_none() {
+                existing.app_session_id = crate::core::activity::session_id_from_env();
+            }
+            if let Some(name) = crate::core::activity::session_name_from_env() {
+                existing.display_name = Some(name);
+            }
+            return Ok(self.adopt_app_session_identity(existing_index));
         }
 
         // A legacy record or a PID-reused record can share this numeric PID.
@@ -437,21 +498,68 @@ impl AgentRegistry {
             agent_type: agent_type.to_string(),
             role: role.map(std::string::ToString::to_string),
             project_root: project_root.to_string(),
-            started_at: Utc::now(),
-            last_active: Utc::now(),
+            started_at: UtcDateTime::now(),
+            last_active: UtcDateTime::now(),
             pid,
             process_identity: Some(identity),
             durable_identity_id: durable_identity_id.map(str::to_string),
             status: AgentStatus::Active,
             status_message: None,
+            agent_status_message: None,
             transport: meta.transport,
             role_source: meta.role_source,
             parent: None,
+            parent_client: None,
+            app_session_id: crate::core::activity::session_id_from_env(),
+            display_name: crate::core::activity::session_name_from_env(),
         });
+        let agent_id = self.adopt_app_session_identity(self.agents.len() - 1);
 
-        self.updated_at = Utc::now();
+        self.updated_at = UtcDateTime::now();
         crate::core::events::emit_agent_action(&agent_id, "register", None);
         Ok(agent_id)
+    }
+
+    /// One app session keeps one bus identity per role across MCP restarts:
+    /// when the presence at `index` (this process, top level) holds a role
+    /// under an app session id, and an earlier presence of the same app
+    /// session held that role in a process that is gone (or finished), the
+    /// presence at `index` takes over that id (and its start), so messages
+    /// and leases addressed to it keep reaching the session. A presence of
+    /// another live process, a child presence, or one bound to another
+    /// durable identity is never taken. Returns the id the presence holds.
+    fn adopt_app_session_identity(&mut self, index: usize) -> String {
+        let current = &self.agents[index];
+        let (Some(app), Some(role)) = (current.app_session_id.clone(), current.role.clone()) else {
+            return current.agent_id.clone();
+        };
+        if role == PLACEHOLDER_ROLE || current.parent.is_some() {
+            return current.agent_id.clone();
+        }
+        let binding = current.durable_identity_id.clone();
+        let earlier = self.agents.iter().enumerate().position(|(i, a)| {
+            i != index
+                && a.parent.is_none()
+                && a.app_session_id.as_deref() == Some(app.as_str())
+                && a.role.as_deref() == Some(role.as_str())
+                && (a.durable_identity_id.is_none() || a.durable_identity_id == binding)
+                && (a.status == AgentStatus::Finished
+                    || a.process_identity.as_ref().is_some_and(|identity| {
+                        !crate::ipc::process::matches_identity(a.pid, identity)
+                    }))
+        });
+        let Some(earlier) = earlier else {
+            return self.agents[index].agent_id.clone();
+        };
+        let old = self.agents.remove(earlier);
+        let index = if earlier < index { index - 1 } else { index };
+        let current = &mut self.agents[index];
+        current.agent_id = old.agent_id;
+        current.started_at = old.started_at;
+        if current.durable_identity_id.is_none() {
+            current.durable_identity_id = old.durable_identity_id;
+        }
+        current.agent_id.clone()
     }
 
     /// Atomically registers this MCP process in the shared on-disk registry.
@@ -510,8 +618,20 @@ impl AgentRegistry {
             agent.transport = Some(transport.clone());
             updated += 1;
         }
-        if updated > 0 {
-            self.updated_at = Utc::now();
+        // Subagents share this process's connection: their copy of the
+        // client follows the handshake too (rc4-39 review).
+        let mut children = 0;
+        for agent in self.agents.iter_mut().filter(|agent| {
+            agent.parent.is_some()
+                && agent.transport.is_none()
+                && agent.status != AgentStatus::Finished
+                && owned_by_current_process(agent)
+        }) {
+            agent.parent_client = Some(transport.clone());
+            children += 1;
+        }
+        if updated + children > 0 {
+            self.updated_at = UtcDateTime::now();
         }
         updated
     }
@@ -646,7 +766,7 @@ impl AgentRegistry {
         if agent.status_message.as_deref() == Some(TRANSPORT_IDLE) {
             agent.status_message = None;
         }
-        agent.last_active = Utc::now();
+        agent.last_active = UtcDateTime::now();
         Ok(())
     }
 
@@ -669,124 +789,27 @@ impl AgentRegistry {
         let agent = &mut self.agents[index];
         agent.status = status;
         agent.status_message = message.map(std::string::ToString::to_string);
-        agent.last_active = Utc::now();
-        self.updated_at = Utc::now();
+        agent.last_active = UtcDateTime::now();
+        self.updated_at = UtcDateTime::now();
         Ok(())
     }
-    /// Records explicit logical-session presence supplied by an owning editor
-    /// integration. Tool activity is deliberately never treated as a session.
-    pub(crate) fn open_or_heartbeat_logical_session(
+
+    /// [`Self::set_status`] for a status line the agent writes itself
+    /// (`ctx_agent action=status`): it is also kept as the agent's own
+    /// line, so readers that share it (team presence) can leave out
+    /// LeanCTX's lifecycle notes, which go through [`Self::set_status`] or
+    /// straight to `status_message` and never touch the agent's own line.
+    pub fn set_status_by_agent(
         &mut self,
-        source: &str,
-        workspace: &str,
-        session_id: &str,
-    ) {
-        let now = Utc::now();
-        self.logical_session_telemetry_seen = true;
-        if let Some(session) = self.logical_sessions.iter_mut().find(|session| {
-            session.source == source
-                && session.workspace == workspace
-                && session.session_id == session_id
-        }) {
-            session.last_heartbeat = now;
-        } else {
-            self.logical_sessions.push(LogicalSessionPresence {
-                source: source.to_string(),
-                workspace: workspace.to_string(),
-                session_id: session_id.to_string(),
-                opened_at: now,
-                last_heartbeat: now,
-            });
-        }
-        self.updated_at = now;
-    }
-
-    pub(crate) fn close_logical_session(
-        &mut self,
-        source: &str,
-        workspace: &str,
-        session_id: &str,
-    ) -> bool {
-        self.logical_session_telemetry_seen = true;
-        let previous_len = self.logical_sessions.len();
-        self.logical_sessions.retain(|session| {
-            session.source != source
-                || session.workspace != workspace
-                || session.session_id != session_id
-        });
-        let removed = self.logical_sessions.len() != previous_len;
-        self.updated_at = Utc::now();
-        removed
-    }
-
-    pub fn cleanup_stale_logical_sessions(&mut self, max_age_seconds: u64) {
-        let seconds = i64::try_from(max_age_seconds).unwrap_or(i64::MAX);
-        let cutoff = Utc::now() - chrono::Duration::seconds(seconds);
-        self.logical_sessions
-            .retain(|session| session.last_heartbeat >= cutoff);
-        self.updated_at = Utc::now();
-    }
-
-    pub fn record_logical_session_presence(
-        event: &str,
-        source: &str,
-        workspace: &str,
-        session_id: &str,
-    ) -> Result<(), String> {
-        let valid_field = |value: &str, max_bytes: usize| {
-            !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
-        };
-        if !valid_field(source, LOGICAL_SESSION_SOURCE_MAX_BYTES)
-            || !valid_field(workspace, LOGICAL_SESSION_WORKSPACE_MAX_BYTES)
-            || !valid_field(session_id, LOGICAL_SESSION_ID_MAX_BYTES)
-        {
-            return Err(
-                "presence fields are empty, too long, or contain control characters".to_string(),
-            );
-        }
-        if !matches!(event, "open" | "heartbeat" | "close") {
-            return Err("event must be open, heartbeat, or close".to_string());
-        }
-
-        let ttl = crate::core::config::Config::load()
-            .agents
-            .logical_session_ttl_seconds;
-        mutate_persistent(|registry| {
-            registry.cleanup_stale_logical_sessions(ttl);
-            match event {
-                "open" | "heartbeat" => {
-                    registry.open_or_heartbeat_logical_session(source, workspace, session_id);
-                }
-                "close" => {
-                    registry.close_logical_session(source, workspace, session_id);
-                }
-                _ => unreachable!("event validated above"),
-            }
-        })
-    }
-
-    /// Gate operations for an explicitly bound presence. Legacy unbound
-    /// entries retain their prior behavior until a migration enables a
-    /// mandatory-binding mode.
-    pub fn require_active_for_presence(
-        &self,
         agent_id: &str,
-        operation: &str,
+        status: AgentStatus,
+        message: Option<&str>,
     ) -> Result<(), String> {
-        let Some(agent) = self.agents.iter().find(|agent| agent.agent_id == agent_id) else {
-            return Ok(());
-        };
-        let Some(durable_id) = agent.durable_identity_id.as_deref() else {
-            return Ok(());
-        };
-        if agent.status == AgentStatus::Finished {
-            return Err(format!(
-                "agent presence '{agent_id}' is finished; cannot {operation}"
-            ));
+        self.set_status(agent_id, status, message)?;
+        if let Some(agent) = self.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+            agent.agent_status_message = message.map(std::string::ToString::to_string);
         }
-        crate::core::agent_registry::require_active(durable_id).map_err(|error| {
-            format!("agent presence '{agent_id}' is not authorized for {operation}: {error}")
-        })
+        Ok(())
     }
 
     pub fn list_active(&self, project_root: Option<&str>) -> Vec<&AgentEntry> {
@@ -874,6 +897,38 @@ impl AgentRegistry {
         )
     }
 
+    /// The live entry `from_agent` posted in `project_root` under the
+    /// idempotency key `key`, if any: the one a keyed post would answer with.
+    fn keyed_post(
+        &self,
+        project_root: Option<&str>,
+        from_agent: &str,
+        key: &str,
+    ) -> Option<&ScratchpadEntry> {
+        let now = UtcDateTime::now();
+        self.scratchpad.iter().find(|entry| {
+            entry.from_agent == from_agent
+                && entry.project_root.as_deref() == project_root
+                && entry.expires_at.is_none_or(|expires| expires > now)
+                && entry
+                    .metadata
+                    .get(REQUEST_ID_METADATA_KEY)
+                    .map(String::as_str)
+                    == Some(key)
+        })
+    }
+
+    /// True when `from_agent` holds a live post in `project_root` under the
+    /// idempotency key `key` (whatever its request).
+    pub fn holds_request_id(
+        &self,
+        project_root: Option<&str>,
+        from_agent: &str,
+        key: &str,
+    ) -> bool {
+        self.keyed_post(project_root, from_agent, key).is_some()
+    }
+
     /// [`Self::post_message_scoped`] with an optional idempotency key
     /// (AP07-G9). A key is scoped to the sender and project: a retry with the
     /// same key and the same request returns the id of the message it first
@@ -912,17 +967,7 @@ impl AgentRegistry {
                         ttl_hours
                     ]),
                 );
-                let now = Utc::now();
-                if let Some(entry) = self.scratchpad.iter().find(|entry| {
-                    entry.from_agent == from_agent
-                        && entry.project_root.as_deref() == project_root
-                        && entry.expires_at.is_none_or(|expires| expires > now)
-                        && entry
-                            .metadata
-                            .get(REQUEST_ID_METADATA_KEY)
-                            .map(String::as_str)
-                            == Some(key)
-                }) {
+                if let Some(entry) = self.keyed_post(project_root, from_agent, key) {
                     return if entry.metadata.get(REQUEST_DIGEST_METADATA_KEY) == Some(&digest) {
                         Ok(entry.id.clone())
                     } else {
@@ -947,8 +992,8 @@ impl AgentRegistry {
             .agents
             .scratchpad_default_ttl_hours;
         let expires_at = Some(match ttl_hours {
-            Some(hours) => Utc::now() + chrono::Duration::hours(hours as i64),
-            None => Utc::now() + chrono::Duration::hours(default_ttl_hours as i64),
+            Some(hours) => UtcDateTime::now() + lean_ctx_time::Duration::hours(hours as i64),
+            None => UtcDateTime::now() + lean_ctx_time::Duration::hours(default_ttl_hours as i64),
         });
         self.scratchpad.push(ScratchpadEntry {
             id: id.clone(),
@@ -961,7 +1006,7 @@ impl AgentRegistry {
             message,
             metadata,
             project_root: project_root.map(std::string::ToString::to_string),
-            timestamp: Utc::now(),
+            timestamp: UtcDateTime::now(),
             read_by: vec![from_agent.to_string()],
             expires_at,
         });
@@ -972,7 +1017,7 @@ impl AgentRegistry {
                 .drain(0..self.scratchpad.len() - max_scratchpad_entries);
         }
 
-        self.updated_at = Utc::now();
+        self.updated_at = UtcDateTime::now();
         Ok(id)
     }
 
@@ -1003,7 +1048,7 @@ impl AgentRegistry {
         render: impl Fn(&ScratchpadEntry) -> String,
     ) -> Result<(Vec<String>, usize), String> {
         self.require_active_for_presence(agent_id, "reading messages")?;
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let floor = self.broadcast_floor(agent_id);
         let unread: Vec<usize> = self
             .scratchpad
@@ -1032,11 +1077,38 @@ impl AgentRegistry {
     /// Whether `agent_id` has a message waiting in `project_root` (what
     /// [`Self::read_unread_scoped`] would return), without marking it read.
     pub(crate) fn has_unread_scoped(&self, agent_id: &str, project_root: &str) -> bool {
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let floor = self.broadcast_floor(agent_id);
         self.scratchpad
             .iter()
             .any(|e| unread_for(e, agent_id, Some(project_root), now, floor))
+    }
+
+    /// The unread messages of `agent_id` in `project_root` in scratchpad
+    /// order (oldest first), without marking them read.
+    pub fn unread_scoped(&self, agent_id: &str, project_root: &str) -> Vec<&ScratchpadEntry> {
+        let now = UtcDateTime::now();
+        let floor = self.broadcast_floor(agent_id);
+        self.scratchpad
+            .iter()
+            .filter(|e| unread_for(e, agent_id, Some(project_root), now, floor))
+            .collect()
+    }
+
+    /// Record `agent_id` as a reader of the messages `ids`; returns how many
+    /// were not read by it yet.
+    pub fn mark_read(&mut self, agent_id: &str, ids: &[String]) -> usize {
+        let mut marked = 0;
+        for entry in self.scratchpad.iter_mut().filter(|e| ids.contains(&e.id)) {
+            if !entry.read_by.iter().any(|reader| reader == agent_id) {
+                entry.read_by.push(agent_id.to_owned());
+                marked += 1;
+            }
+        }
+        if marked > 0 {
+            self.updated_at = UtcDateTime::now();
+        }
+        marked
     }
 
     /// Block until `agent_id` has a message waiting in `project_root`
@@ -1098,7 +1170,7 @@ impl AgentRegistry {
         project_root: Option<&str>,
     ) -> Result<Vec<&ScratchpadEntry>, String> {
         self.require_active_for_presence(agent_id, "reading messages")?;
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         let floor = self.broadcast_floor(agent_id);
         let unread_indices: Vec<usize> = self
             .scratchpad
@@ -1112,7 +1184,7 @@ impl AgentRegistry {
             self.scratchpad[*i].read_by.push(agent_id.to_string());
         }
 
-        self.updated_at = Utc::now();
+        self.updated_at = UtcDateTime::now();
 
         Ok(unread_indices
             .into_iter()
@@ -1121,9 +1193,9 @@ impl AgentRegistry {
     }
 
     pub fn cleanup_stale(&mut self, max_age_hours: u64) {
-        let now = Utc::now();
-        let cutoff = now - chrono::Duration::hours(max_age_hours as i64);
-        let worker_cutoff = now - chrono::Duration::seconds(active_worker_lease_seconds());
+        let now = UtcDateTime::now();
+        let cutoff = now - lean_ctx_time::Duration::hours(max_age_hours as i64);
+        let worker_cutoff = now - lean_ctx_time::Duration::seconds(active_worker_lease_seconds());
         let mut compatibility_identities = ProcessIdentityIndex::load();
         let mut identities_changed = false;
         let mut newly_certified = Vec::new();
@@ -1218,11 +1290,11 @@ impl AgentRegistry {
         }
 
         // Remove expired scratchpad entries.
-        let now = Utc::now();
+        let now = UtcDateTime::now();
         self.scratchpad
             .retain(|entry| entry.expires_at.is_none_or(|exp| exp > now));
 
-        self.updated_at = Utc::now();
+        self.updated_at = UtcDateTime::now();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1236,7 +1308,7 @@ impl AgentRegistry {
         self.save_locked(&dir)
     }
 
-    fn save_locked(&self, dir: &std::path::Path) -> Result<(), String> {
+    pub(super) fn save_locked(&self, dir: &std::path::Path) -> Result<(), String> {
         let path = dir.join("registry.json");
         save_registry_file(&path, self)
     }
@@ -1249,6 +1321,15 @@ impl AgentRegistry {
 
     pub fn load_or_create() -> Self {
         Self::load().unwrap_or_default()
+    }
+
+    /// The registry, read strictly: no file yet is an empty registry, but a
+    /// file that cannot be read or parsed is an error rather than "no
+    /// agents" (for callers that must fail closed, e.g. a worker sweep that
+    /// would otherwise take every live session's worker for idle).
+    pub fn load_checked() -> Result<Self, String> {
+        let dir = agents_dir()?;
+        Ok(load_registry_file(&dir.join("registry.json"))?.unwrap_or_default())
     }
 
     /// Atomically load, mutate, and persist the registry under a single file
@@ -1281,8 +1362,8 @@ impl Default for AgentRegistry {
     }
 }
 
-/// "Announce this machine's agents now", from the Hive connector when it is
-/// linked in (`core::hive::register_hooks`): a revived worker is on the bus
+/// "Announce this machine's agents now", from the Cloud connector when it is
+/// linked in (`core::cloud::register_hooks`): a revived worker is on the bus
 /// again before its next claim. Bookkeeping only; without it nothing waits.
 static ANNOUNCE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
@@ -1308,3 +1389,6 @@ mod logical_session_tests;
 #[cfg(test)]
 #[path = "registry_presence_tests.rs"]
 mod presence_tests;
+
+#[path = "registry_logical_session.rs"]
+mod logical_session;

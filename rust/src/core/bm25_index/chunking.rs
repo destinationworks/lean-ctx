@@ -24,7 +24,9 @@ pub fn tokenize(text: &str) -> Vec<String> {
     split_camel_case_tokens(&tokens)
 }
 
-pub(crate) fn tokenize_for_index(text: &str) -> Vec<String> {
+// pub only for lean-ctx-engine-ext; not public API
+#[doc(hidden)]
+pub fn tokenize_for_index(text: &str) -> Vec<String> {
     tokenize(text)
 }
 
@@ -187,6 +189,7 @@ pub(crate) fn extract_admitted_chunks(
                 *remaining_chunks -= 1;
                 exhausted.set(*remaining_chunks == 0 || *remaining_bytes == 0);
                 chunks.push(CodeChunk {
+                    input_origin: None,
                     file_path: file_path.into(),
                     symbol_name: name.into(),
                     kind,
@@ -444,6 +447,7 @@ fn extract_chunks_fallback_budgeted(
             let token_count = tokenize(&block).len();
 
             chunks.push(CodeChunk {
+                input_origin: None,
                 file_path: file_path.to_string(),
                 symbol_name: name,
                 kind,
@@ -485,6 +489,7 @@ fn extract_chunks_fallback_budgeted(
                 let start_line = 1 + bytecount::count(&bytes[..c.offset], b'\n');
                 let end_line = start_line + bytecount::count(slice, b'\n');
                 chunks.push(CodeChunk {
+                    input_origin: None,
                     file_path: file_path.to_string(),
                     symbol_name: name,
                     kind: ChunkKind::Module,
@@ -511,6 +516,7 @@ fn extract_chunks_fallback_budgeted(
                 .collect::<Vec<_>>()
                 .join("\n");
             chunks.push(CodeChunk {
+                input_origin: None,
                 file_path: file_path.to_string(),
                 symbol_name: file_path.to_string(),
                 kind: ChunkKind::Module,

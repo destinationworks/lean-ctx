@@ -413,7 +413,7 @@ fn small_files_section(composed: &str, project_root: &str, allow_secret: bool) -
             break;
         }
         let path = std::path::Path::new(project_root).join(&rel);
-        if !allow_secret && lean_ctx::core::io_boundary::is_secret_like(&path).is_some() {
+        if lean_ctx::core::io_boundary::withheld_secret(&path, allow_secret).is_some() {
             continue;
         }
         let Ok(meta) = std::fs::metadata(&path) else {
@@ -534,7 +534,7 @@ fn handle_in_view(task: &str, project_root: &str, crp_mode: CrpMode) -> (String,
     //    a symbol whose body adds no new keyword, are naturally pruned.
     drop(exact_phase);
     let symbols_phase = lean_ctx::core::phase_timing::enter("ctx_compose: symbol bodies");
-    use lean_ctx::core::context_packing::CoverageItem;
+    use lean_ctx_ext::core::context_packing::CoverageItem;
     let mut snippets: Vec<String> = Vec::new();
     let mut items: Vec<CoverageItem> = Vec::new();
     for kw in &keywords {
@@ -562,7 +562,7 @@ fn handle_in_view(task: &str, project_root: &str, crp_mode: CrpMode) -> (String,
         }
     }
     if !items.is_empty() {
-        let selected = lean_ctx::core::context_packing::greedy_max_coverage(
+        let selected = lean_ctx_ext::core::context_packing::greedy_max_coverage(
             &items,
             symbol_budget_tokens(),
             |_| 1.0,

@@ -33,6 +33,7 @@ use lean_ctx::core::provider_bandit::ProviderBandit;
 
 fn code_chunk(path: &str, symbol: &str, content: &str, kind: ChunkKind) -> ContentChunk {
     ContentChunk::from(CodeChunk {
+        input_origin: None,
         file_path: path.into(),
         symbol_name: symbol.into(),
         kind,
@@ -197,6 +198,7 @@ fn scenario_bug_investigation_full_pipeline() {
         admission_policy: None,
         source_root: None,
         provider_origins: std::sync::Arc::default(),
+        build_stopped: false,
     };
     let mut edges: Vec<IndexEdge> = Vec::new();
     let mut cache = SessionCache::new();

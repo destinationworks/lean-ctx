@@ -383,7 +383,7 @@ pub(super) fn redirect_read(tool_input: Option<&serde_json::Value>) -> String {
         let final_output = output;
         let drifting = matches!(
             lean_ctx::core::data_dir::lean_ctx_data_dir(),
-            Ok(ref d) if lean_ctx::core::bypass_hint::model_is_drifting(d)
+            Ok(ref d) if lean_ctx_ext::core::bypass_hint::model_is_drifting(d)
         );
         if !final_output.is_empty() && std::fs::write(&temp_path, &final_output).is_ok() {
             let temp_str = temp_path.to_str().unwrap_or("");
@@ -408,7 +408,7 @@ pub(super) fn redirect_read(tool_input: Option<&serde_json::Value>) -> String {
                 ))
             } else if drifting {
                 Some(
-                    lean_ctx::core::bypass_hint::REDIRECT_SUFFIX
+                    lean_ctx_ext::core::bypass_hint::REDIRECT_SUFFIX
                         .trim()
                         .to_string(),
                 )
@@ -704,11 +704,7 @@ fn redirect_temp_path(key: &str) -> std::path::PathBuf {
 
     let temp_dir = std::env::temp_dir().join("lean-ctx-hook");
     let _ = std::fs::create_dir_all(&temp_dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let _ = lean_ctx::core::secure_fs::restrict_to_owner(&temp_dir);
     temp_dir.join(format!("{hash:016x}.lctx"))
 }
 

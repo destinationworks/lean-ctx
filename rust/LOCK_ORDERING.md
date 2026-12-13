@@ -160,20 +160,35 @@ All `std::sync::Mutex` unless noted otherwise.
 | L133 | `STORE` (last model) | `proxy/usage_meter.rs` | `OnceLock<Mutex<Option<LastModel>>>` | The proxy's last foreground model and its time. Written in `record`, read in `persist` and `resume_from_disk`; the guard is held only to copy or replace the value and is never nested with the usage stores. Independent leaf lock. Poison is recovered. |
 | L134 | `.maintenance.lock` (receipt store) | `core/context_admission/receipt_store/retention.rs:62` | `fs2` exclusive file lock on `<data>/gateway/.maintenance.lock` | One maintenance pass of the gateway evidence store at a time, across processes. Try-only, never waited for: a holder elsewhere means the pass is skipped. Taken before the capacity ledger lock (`.usage.lock`, taken and released per booking batch) and never while that lock is held. |
 | L135 | `CANDIDATES` | `core/providers/credentials.rs:83` | `RwLock<Option<BTreeMap<String, String>>>` | Candidate provider settings a `check --stdin` installs for the duration of the check (`set_candidates`, `clear_candidates`); read by `var`/`is_set`. Held only to copy a value or replace the map, no I/O while held; independent leaf lock, never nested. Poison is recovered. |
-| L136 | `INDEXES` | `core/dashboard_pro/ledger.rs:646` | `OnceLock<Mutex<HashMap<PathBuf, LedgerIndex>>>` | The cockpit Ledger page's per-file savings index. Held across one `refresh` (an append-only read of that ledger file) and the caller's closure on it (`browse`, `report`, `proxy_days`, `recorded_price`, and `export_entries`, whose callback builds the export in memory); takes no other static lock and performs no network or write I/O while held. Poison is recovered. |
+| L136 | `INDEXES` | `crates/lean-ctx-apps/src/core/dashboard_pro/ledger.rs:646` | `OnceLock<Mutex<HashMap<PathBuf, LedgerIndex>>>` | The cockpit Ledger page's per-file savings index. Held across one `refresh` (an append-only read of that ledger file) and the caller's closure on it (`browse`, `report`, `proxy_days`, `recorded_price`, and `export_entries`, whose callback builds the export in memory); takes no other static lock and performs no network or write I/O while held. Poison is recovered. |
 | L137 | `RING` | `tools/ctx_edit/applied_edits.rs:54` | `OnceLock<Mutex<Ring>>` | The last 64 edits `ctx_edit` applied in this process (path, old and new string digests), so a repeat of one answers "No change". Held only to push or look up one entry; no I/O while held (paths are canonicalized before); independent leaf lock, never nested. A poisoned lock only skips the record or the check. |
 | L138 | `STATES` | `core/providers/emspace.rs:519` | `OnceLock<Mutex<HashMap<String, RootState>>>` | Per project root: whether a linked emspace space is readable (rechecked every 10 min) and when it was last indexed or its sessions read. Held for one entry lookup and the closure on it; the 10-minute recheck stats `.emspace` in the root and each ancestor and looks for the CLI on PATH and in ~/.local/bin while held (no process spawn, no network); the emspace calls and the separate fs2 index lock run outside it. Takes no other static lock; independent leaf lock. Poison is recovered. |
 | L139 | `DELIVERY_OUTCOMES` | `core/a2a/health.rs:25` | `Mutex<DeliveryOutcomes>` | A2A transport delivery outcomes (failure count, last success, last failure) reported by the health view; held only to update or copy the counters; independent leaf lock, never nested |
 | L140 | `REFRESHING` | `core/bm25_cache.rs:104` | `Mutex<Vec<PathBuf>>` | Roots whose background BM25 reload is running, so a stale entry starts at most one reload per root; held only to check, push or remove a root, never across the reload; independent leaf lock, never nested |
-| L141 | `QUEUE` | `core/hive/background.rs:36` | `Mutex<Option<Queue>>` (with `WAKE: Condvar`) | Hive background request queue (pending lease, renew, release and task calls) and the answers waiting per caller; the worker takes a job and releases the lock before running it, so no Hive request runs under it; independent leaf lock, never nested |
+| L141 | `QUEUE` | `core/cloud/background.rs:36` | `Mutex<Option<Queue>>` (with `WAKE: Condvar`) | Cloud background request queue (pending lease, renew, release and task calls) and the answers waiting per caller; the worker takes a job and releases the lock before running it, so no Cloud request runs under it; independent leaf lock, never nested |
 | L142 | `RUNNING` | `core/phase_timing.rs:19` | `Mutex<BTreeMap<u64, (&'static str, Instant)>>` | Phase timers still running, one entry per guard, so `current()` names the newest; held only to insert, remove or read one entry; independent leaf lock, never nested |
+| L143 | `IDE_TARGETS` | `core/pathjail_ide_dirs.rs:78` | `Mutex<Option<TargetsEntry>>` | Editor targets behind the PathJail IDE config allow dirs (#2195), keyed on home + config generation + editor env, 60 s TTL; held only to read or replace the entry (the targets are built without it); independent leaf lock, never nested |
+| L144 | `LEDGER` | `core/request_ledger.rs:134` | `Mutex<Ledger>` | Request ledger of a serving process (#2197): pending requests by id with method and stage, last tool completion, last initialize; held only to insert, update, remove or copy entries, released before `phase_timing::current()` (L142) or any I/O; independent leaf lock, never nested |
+| L145 | `VALIDATED_TIPS` | `core/ocla/unified_ledger.rs:273` | `Mutex<Vec<ValidatedTip>>` | Per ledger path, the prefix of the unified savings ledger this process already validated (#2196), so an append parses only newer records; taken only while the ledger's OS file lock is held, to copy, replace or drop one entry, never across I/O; independent leaf lock, never nested |
+| L146 | `QUEUES` (file-lock turns) | `crates/lean-ctx-fs/src/file_lock.rs:96` | `OnceLock<Mutex<HashMap<PathBuf, Arc<Queue>>>>` | Per lock path, the in-process FIFO queue behind `file_lock::Turn` (#2214). Held only to get or insert a path's queue and draw a ticket (`take_turn`), or to advance and remove an idle queue (`Turn::drop`); L147 is taken under it, nothing else; never held while waiting, across I/O or across a file lock. Poison is recovered. See "File-lock turns" in Section 3 |
+| L147 | `Queue.line` (per path, not static) | `crates/lean-ctx-fs/src/file_lock.rs:69` | `Mutex<Line>` (with `moved: Condvar`) | The ticket counters (`next`, `serving`) and abandoned tickets of one lock path's turn queue. Taken under L146 to draw a ticket or to advance, and alone while a waiter sleeps on `moved` (the condvar releases it). Takes no other lock; no I/O while held. Poison is recovered |
+| L148 | `ACTIVE` (session taint) | `core/session/taint.rs:42` | `LazyLock<Arc<tokio::sync::RwLock<Option<Active>>>>` (bounded lock) | The bound session id and its in-memory input taint (pz21). Taken through `bounded_lock::{read_for,write_for}` with a 2 s budget, only to merge or copy the taint; a timeout fails closed (the taint reads as overflowed). Sidecar reads and writes run after it is released; independent leaf lock, never nested |
+| L149 | `SESSION_SEQ` (audit v2) | `core/audit_trail/v2.rs:160` | `Mutex<Option<HashMap<String, u64>>>` | The next audit-entry `seq` per session in this process (ent3-1). Taken by `append_locked` under the exclusive audit-trail file lock, held only to draw one number; takes no other lock and does no I/O; leaf lock. Poison is recovered |
+| L150 | `KINDS` (derivation cache) | `core/derivation_cache.rs:862` | `Mutex<Vec<&'static str>>` | Interning set for decoded signature kinds (#2247), bounded to 64 kinds of at most 32 bytes. Taken by `intern_kind` only to find or push one entry; takes no other lock and does no I/O; leaf lock. Poison is recovered |
+| L151 | `FLOOR_CACHE` (Cloud floor) | `core/policy/cloud_agents.rs:85` | `Mutex<Option<CachedFloor>>` | The checked Cloud policy floor (`floor.json` + `required.json`) of one directory, keyed by file stamp (mtime, length, inode) so it is re-read only when a file changes (ent2-2/ent2-4). Held while comparing the stamps (taken before the lock) and, on a change, re-reading and checking the two small files; takes no other lock; leaf lock. Poison is recovered (the entry is rebuilt from disk) |
+| L152 | `ROUTED_CACHE` (proxy routing) | `proxy_setup/mod.rs:228` | `Mutex<Option<RoutedCache>>` | The last `egress_routed_hosts` answer for `security.require_proxy`, keyed by home, the routing files and their stamps (mtime, length), so the agent configs are re-read only when one changes. Held only to compare and to store; the stamps are taken and the configs read (with `Config::load`, L4) outside it; takes no other lock; leaf lock. Poison is recovered (the entry is rebuilt) |
+| L153 | `ADOPTED_ROOTS` (project adoption) | `core/pathjail_autobind.rs:220` | `Mutex<Vec<PathBuf>>` | Projects this process adopted from a first path (canonical), at most one per session; `mark_adopted` pushes a root, `adopted_write_denial` clones the list and judges the write after releasing it. Takes no other lock and does no I/O while held; leaf lock. Poison is recovered |
+| L154 | `ORPHANS` (request ledger) | `core/request_ledger.rs:164` | `Mutex<BTreeMap<u64, OrphanedHandler>>` | Handler threads a call stopped waiting for and that are still running (#2279), by orphan id. `HandlerWait::drop` inserts and `HandlerRun::drop` removes an entry while holding that handler's own state mutex (per handler, not static; always taken first); `snapshot` copies the count and the oldest entry after releasing `LEDGER` (L144). Takes no other lock and does no I/O while held; leaf lock. Poison is recovered |
 
 ### CLI cache transaction file lock
 
 `core::cli_cache::CacheTransaction` acquires the existing bounded `agents::FileLock`
 on `<data_dir>/cli-cache/cache.lock` before loading `cache.json` and retains it
 through mutation and atomic replacement. Read, invalidate, clear, project reset,
-and statistics use this same authority. Acquisition waits at most 750 ms. Cache
+and statistics use this same authority. Acquisition takes a file-lock turn first
+(L146/L147): a timeout (`agents::ACQUIRE_TIMEOUT`, 5 s) means no handover for that
+long, so the total wait is unbounded while the in-process queue keeps moving; the
+polled OS file lock is then bounded by the same timeout. Cache
 failure returns full content for reads and an error for explicit cache commands
 or post-refactor eviction; it never permits an unlocked write. No callbacks,
 network, awaits, or nested cache transactions occur while held. Refactor callers
@@ -304,6 +319,7 @@ nesting is expected. Within a single tool handler, acquire at most one at a time
 | `SharedProtocol` | `mcp_stdio.rs:30` | `Arc<Mutex<Option<WireProtocol>>>` | MCP stdio wire protocol (std::sync) |
 | `SessionEntry.session` | `core/context_os/shared_sessions.rs:31` | `Arc<tokio::sync::RwLock<SessionState>>` | Shared session state across channels |
 | `RENEWED` | `core/agents/registry.rs:43` | `Mutex<BTreeSet<String>>` | Agents whose expired registration a heartbeat renewed, until reported (leaf, std::sync) |
+| `SUFFIX_CACHE` | `core/agents/directives.rs:415` | `Mutex<Option<(Option<SystemTime>, String, Option<String>)>>` | Pending-directive suffix per agent, keyed by the records' mtime; held only to compare and store, no I/O under it (leaf, std::sync) |
 | `VERDICTS` | `core/knowledge/protection.rs:61` | `LazyLock<Mutex<HashMap<[u8; 32], bool>>>` | Admission verdicts of facts by content key (leaf, std::sync) |
 | `PARSED` | `core/knowledge/persist.rs:91` | `OnceLock<Mutex<HashMap<PathBuf, (Key, ProjectKnowledge)>>>` | Parsed knowledge stores by file identity (leaf, std::sync) |
 | `SCOPES` | `core/savings_ledger/project_scope.rs:23` | `Mutex<Vec<(PathBuf, Instant, ProjectScope)>>` | Recent project scopes of the savings ledger (leaf, std::sync) |
@@ -417,6 +433,31 @@ because `Config::CACHE` is a self-contained cache lock — always released insid
 `Config::load` and **never** held while acquiring `BACKENDS`, so no cycle exists.
 Rule: never acquire L4 and then L22.
 
+### File-lock turns (L146 → L147) before file locks
+
+`lean-ctx-fs::file_lock::take_turn` queues the threads of one process per lock
+path in arrival order. Its two locks nest only as **L146 (`QUEUES`) → L147
+(`Queue.line`)**: a ticket is drawn, and a release advances the line and removes
+an idle queue, with both held; a waiter then sleeps on `moved` holding L147 alone.
+Neither is held once `take_turn` returns or `Turn::drop` notifies. The `Turn`
+itself is held across the file lock it guards, so the order is:
+
+```
+Turn(P)  (L146 → L147, both released on return)
+ └─► agents::FileLock(P) OS file lock (polled, bounded by the timeout)
+
+Turn(<knowledge dir>/.knowledge.lock)
+ └─► L41 KNOWLEDGE_LOCKS (per-project in-process mutex, polled)
+      └─► .knowledge.lock OS file lock (polled)
+```
+
+Release runs in reverse: the OS file lock is unlocked and its file closed before
+the turn passes on (`FileLock` field order `file`, `_turn`; knowledge:
+`file`, `_guard`, `lock`, `_turn`). Never take a turn while holding the file lock
+or L41 for the same path. A waiter's timeout counts only time without a
+handover; a waiter that times out leaves an abandoned ticket the next release
+skips.
+
 ### Worker Thread Tuning
 
 The Tokio runtime worker thread count defaults to `available_parallelism().clamp(1, 4)`.
@@ -426,7 +467,7 @@ is always `worker_threads * 4`, clamped to `[8, 32]`.
 
 ### Independent Static Locks (L3–L137)
 
-All other static locks (L3–L137) — **except the L22 → L4 pair documented above** — are
+All other static locks (L3–L137) — **except the L22 → L4 and L146 → L147 pairs documented above** — are
 **independent singletons**: they protect isolated subsystem state and are never nested inside
 each other. Each should be acquired in isolation:
 

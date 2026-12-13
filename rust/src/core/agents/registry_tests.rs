@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
+use lean_ctx_time::UtcDateTime;
 
 use super::{AgentDiary, AgentEntry, AgentRegistry, AgentStatus, DiaryEntryType, ScratchpadEntry};
 use crate::core::a2a::message::{MessagePriority, PrivacyLevel};
@@ -243,9 +243,9 @@ fn read_unread_scoped_consumes_each_message_once() {
         message: "expired handoff".to_string(),
         metadata: HashMap::new(),
         project_root: Some("/project-a".to_string()),
-        timestamp: Utc::now(),
+        timestamp: UtcDateTime::now(),
         read_by: vec![],
-        expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(UtcDateTime::now() - lean_ctx_time::Duration::hours(1)),
     });
 
     let first: Vec<String> = reg
@@ -407,9 +407,9 @@ fn expired_messages_are_skipped_in_read_unread() {
         message: "I am expired".to_string(),
         metadata: HashMap::new(),
         project_root: None,
-        timestamp: Utc::now(),
+        timestamp: UtcDateTime::now(),
         read_by: vec![],
-        expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(UtcDateTime::now() - lean_ctx_time::Duration::hours(1)),
     });
     reg.post_message("agent-a", None, "test", "I am fresh")
         .expect("message");
@@ -435,9 +435,9 @@ fn cleanup_stale_removes_expired_scratchpad() {
         message: "expired".to_string(),
         metadata: HashMap::new(),
         project_root: None,
-        timestamp: Utc::now(),
+        timestamp: UtcDateTime::now(),
         read_by: vec![],
-        expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+        expires_at: Some(UtcDateTime::now() - lean_ctx_time::Duration::hours(1)),
     });
 
     reg.cleanup_stale(super::presence_ttl());
@@ -471,6 +471,34 @@ fn set_status() {
         reg.agents[0].status_message,
         Some("waiting for review".to_string())
     );
+}
+
+/// h7b: only a status line the agent wrote itself counts as its own; a
+/// lifecycle note LeanCTX writes afterwards (by `set_status` or straight
+/// into `status_message`) is never read as one.
+#[test]
+fn h7b_agent_status_line_is_only_what_the_agent_wrote() {
+    let mut reg = AgentRegistry::new();
+    let id = reg
+        .register("claude", None, "/tmp/project", None)
+        .expect("current process can be registered");
+    assert_eq!(reg.agents[0].agent_status_line(), None);
+    reg.set_status_by_agent(&id, AgentStatus::Active, Some("Fix the login page"))
+        .expect("registered agent exists");
+    assert_eq!(
+        reg.agents[0].agent_status_line(),
+        Some("Fix the login page")
+    );
+    reg.agents[0].status_message = Some(super::TRANSPORT_IDLE.to_string());
+    assert_eq!(reg.agents[0].agent_status_line(), None);
+    reg.set_status_by_agent(&id, AgentStatus::Active, Some("Review !42"))
+        .expect("registered agent exists");
+    reg.set_status(&id, AgentStatus::Idle, Some(super::WORKER_LEASE_EXPIRED))
+        .expect("registered agent exists");
+    assert_eq!(reg.agents[0].agent_status_line(), None);
+    reg.set_status_by_agent(&id, AgentStatus::Active, None)
+        .expect("registered agent exists");
+    assert_eq!(reg.agents[0].agent_status_line(), None);
 }
 
 #[test]
@@ -609,8 +637,57 @@ fn over_former_mutating_cap_session_keeps_its_real_role() {
     assert_eq!(registry.list_active(None).len(), 5);
 }
 
+#[test]
+fn an_app_session_keeps_its_bus_id_per_role_across_mcp_restarts() {
+    let _isolated = crate::core::data_dir::isolated_data_dir();
+    let mut reg = AgentRegistry::new();
+    // A presence of the session without a process identity: it may be
+    // live, so it is never taken over.
+    let mut unknown = test_entry("claude-999998-live", "/p", 999_998);
+    unknown.process_identity = None;
+    unknown.role = Some("tester".into());
+    unknown.app_session_id = Some("app-1".into());
+    // The session's earlier MCP process: finished.
+    let mut gone = unknown.clone();
+    gone.agent_id = "claude-999999-old".into();
+    gone.status = AgentStatus::Finished;
+    let mut other_role = gone.clone();
+    other_role.agent_id = "claude-999999-other".into();
+    other_role.role = Some("coder".into());
+    reg.agents.push(unknown);
+    reg.agents.push(gone);
+    reg.agents.push(other_role);
+
+    let fresh = reg.register("claude", Some("tester"), "/p", None).unwrap();
+    assert_ne!(fresh, "claude-999999-old", "no app session: a new id");
+    let index = reg.agents.iter().position(|a| a.agent_id == fresh).unwrap();
+    reg.agents[index].app_session_id = Some("app-1".into());
+
+    let kept = reg.adopt_app_session_identity(index);
+    assert_eq!(
+        kept, "claude-999999-old",
+        "the session's id for the role is reused"
+    );
+    let ids: Vec<&str> = reg.agents.iter().map(|a| a.agent_id.as_str()).collect();
+    assert_eq!(
+        ids.len(),
+        3,
+        "the old entry is taken over, not duplicated: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"claude-999998-live"),
+        "a presence without identity is never taken over"
+    );
+    assert!(
+        ids.contains(&"claude-999999-other"),
+        "another role stays its own"
+    );
+    let own = reg.agents.iter().find(|a| a.agent_id == kept).unwrap();
+    assert_eq!(own.pid, std::process::id(), "now held by this process");
+}
+
 fn test_entry(agent_id: &str, project_root: &str, pid: u32) -> AgentEntry {
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     AgentEntry {
         agent_id: agent_id.to_string(),
         agent_type: "cursor".to_string(),
@@ -623,9 +700,13 @@ fn test_entry(agent_id: &str, project_root: &str, pid: u32) -> AgentEntry {
         durable_identity_id: None,
         status: AgentStatus::Active,
         status_message: None,
+        agent_status_message: None,
         transport: None,
         role_source: None,
         parent: None,
+        parent_client: None,
+        app_session_id: None,
+        display_name: None,
     }
 }
 
@@ -633,7 +714,7 @@ fn test_entry(agent_id: &str, project_root: &str, pid: u32) -> AgentEntry {
 fn cleanup_stale_caps_recent_finished_history() {
     let _isolated = crate::core::data_dir::isolated_data_dir();
     let mut reg = AgentRegistry::new();
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     reg.agents = (0..(super::MAX_RETAINED_FINISHED_AGENTS + 2))
         .map(|offset| {
             let mut agent = test_entry(
@@ -642,7 +723,7 @@ fn cleanup_stale_caps_recent_finished_history() {
                 std::process::id(),
             );
             agent.status = AgentStatus::Finished;
-            agent.last_active = now - chrono::Duration::seconds(offset as i64);
+            agent.last_active = now - lean_ctx_time::Duration::seconds(offset as i64);
             agent
         })
         .collect();
@@ -726,8 +807,8 @@ fn cleanup_stale_prunes_dead_pid_from_active_list() {
 fn cleanup_stale_expires_quiet_active_worker_even_when_process_lives() {
     let _isolated = crate::core::data_dir::isolated_data_dir();
     let mut quiet = test_entry("quiet", "/proj/a", std::process::id());
-    quiet.last_active =
-        Utc::now() - chrono::Duration::seconds(super::active_worker_lease_seconds() + 1);
+    quiet.last_active = UtcDateTime::now()
+        - lean_ctx_time::Duration::seconds(super::active_worker_lease_seconds() + 1);
     let mut registry = AgentRegistry::new();
     registry.agents.push(quiet);
 
@@ -765,7 +846,7 @@ fn cleanup_stale_rejects_a_reused_pid_with_the_wrong_identity() {
 
 #[test]
 fn legacy_identity_recovery_requires_the_original_lean_ctx_process() {
-    let started_at = Utc::now();
+    let started_at = UtcDateTime::now();
     let agent = AgentEntry {
         agent_id: "legacy".to_string(),
         agent_type: "mcp".to_string(),
@@ -778,9 +859,13 @@ fn legacy_identity_recovery_requires_the_original_lean_ctx_process() {
         durable_identity_id: None,
         status: AgentStatus::Active,
         status_message: None,
+        agent_status_message: None,
         transport: None,
         role_source: None,
         parent: None,
+        parent_client: None,
+        app_session_id: None,
+        display_name: None,
     };
     let registered_after_boot = crate::ipc::process::ProcessIdentity {
         start_marker: u64::try_from(started_at.timestamp_micros() - 1_000_000)
@@ -813,7 +898,7 @@ fn legacy_identity_recovery_requires_the_original_lean_ctx_process() {
 
 #[test]
 fn only_the_known_legacy_false_positive_is_recoverable() {
-    let now = Utc::now();
+    let now = UtcDateTime::now();
     let mut agent = AgentEntry {
         agent_id: "legacy".to_string(),
         agent_type: "mcp".to_string(),
@@ -826,9 +911,13 @@ fn only_the_known_legacy_false_positive_is_recoverable() {
         durable_identity_id: None,
         status: AgentStatus::Finished,
         status_message: Some("process identity no longer matches".to_string()),
+        agent_status_message: None,
         transport: None,
         role_source: None,
         parent: None,
+        parent_client: None,
+        app_session_id: None,
+        display_name: None,
     };
     assert!(super::is_recoverable_legacy_finished(&agent));
 
@@ -866,16 +955,20 @@ fn mutate_locked_survives_concurrent_writers() {
                             agent_type: "test".to_string(),
                             role: None,
                             project_root: "/tmp/project".to_string(),
-                            started_at: Utc::now(),
-                            last_active: Utc::now(),
+                            started_at: UtcDateTime::now(),
+                            last_active: UtcDateTime::now(),
                             pid: 10_000 + i,
                             process_identity: None,
                             durable_identity_id: None,
                             status: AgentStatus::Active,
                             status_message: None,
+                            agent_status_message: None,
                             transport: None,
                             role_source: None,
                             parent: None,
+                            parent_client: None,
+                            app_session_id: None,
+                            display_name: None,
                         });
                     });
                     match outcome {
@@ -923,7 +1016,7 @@ fn bus_message_is_admitted_on_post_and_reauthorized_under_the_current_policy() {
         message,
         metadata,
         project_root: Some("/project".into()),
-        timestamp: Utc::now(),
+        timestamp: UtcDateTime::now(),
         read_by: Vec::new(),
         expires_at: None,
     };
@@ -1004,8 +1097,8 @@ fn worker_lease_idles_a_live_transport_instead_of_finishing_it() {
             claude_transport(),
         )
         .expect("current process has an identity");
-    registry.agents[0].last_active =
-        Utc::now() - chrono::Duration::seconds(super::active_worker_lease_seconds() + 1);
+    registry.agents[0].last_active = UtcDateTime::now()
+        - lean_ctx_time::Duration::seconds(super::active_worker_lease_seconds() + 1);
 
     registry.cleanup_stale(super::presence_ttl());
 
@@ -1281,7 +1374,7 @@ fn a_new_agent_gets_no_backlog_of_old_broadcasts() {
         )
         .expect("message");
         let last = reg.scratchpad.last_mut().expect("posted");
-        last.timestamp = Utc::now() - chrono::Duration::minutes(minutes_ago);
+        last.timestamp = UtcDateTime::now() - lean_ctx_time::Duration::minutes(minutes_ago);
     };
     let me = reg
         .register("claude", Some("improver"), "/project", None)
@@ -1304,4 +1397,109 @@ fn a_new_agent_gets_no_backlog_of_old_broadcasts() {
             "new broadcast\n"
         ]
     );
+}
+
+/// rc4-39: a subagent that names no app (`ctx_agent` defaults it to
+/// `subagent`) is recorded with its parent's app, so Cloud never announces
+/// it as `unknown`; a type it names itself is kept.
+#[test]
+fn a_subagent_without_an_app_takes_its_parents() {
+    let mut reg = AgentRegistry::new();
+    let lead = reg
+        .register("codex", Some("lead"), "/tmp/project", None)
+        .expect("parent");
+    let child = reg
+        .register_child("subagent", "web-2", "/tmp/project", &lead)
+        .expect("child");
+    let type_of = |reg: &AgentRegistry, id: &str| {
+        reg.agents
+            .iter()
+            .find(|a| a.agent_id == id)
+            .map(|a| a.agent_type.clone())
+    };
+    assert_eq!(type_of(&reg, &child).as_deref(), Some("codex"));
+    let own = reg
+        .register_child("cursor", "web-3", "/tmp/project", &lead)
+        .expect("child with its own type");
+    assert_eq!(type_of(&reg, &own).as_deref(), Some("cursor"));
+
+    // The parent's handshake outranks the type it declared.
+    set_parent(&mut reg, &lead, "unknown", "claude-code");
+    assert_eq!(reg.child_agent_type("", &lead), "claude-code");
+    assert_eq!(reg.child_agent_type("unknown", &lead), "claude-code");
+    // Nothing better known: the type stays as named.
+    set_parent(&mut reg, &lead, "mcp", "unknown");
+    assert_eq!(reg.child_agent_type("subagent", &lead), "subagent");
+    assert_eq!(reg.child_agent_type("subagent", "not-here"), "subagent");
+}
+
+fn set_parent(reg: &mut AgentRegistry, id: &str, agent_type: &str, host: &str) {
+    let parent = reg
+        .agents
+        .iter_mut()
+        .find(|a| a.agent_id == id)
+        .expect("parent entry");
+    parent.agent_type = agent_type.into();
+    parent.transport = Some(super::TransportClient {
+        host: host.into(),
+        name: None,
+        version: None,
+    });
+}
+
+/// rc4-39 review: a subagent keeps the `subagent` prefix in its id (only
+/// the type it is recorded with changes) and carries its parent's MCP
+/// client, also for an app outside every host table (Zed), and that copy
+/// follows a later handshake.
+#[test]
+fn a_subagent_keeps_its_id_prefix_and_carries_its_parents_client() {
+    let mut reg = AgentRegistry::new();
+    let lead = reg
+        .register("codex", Some("lead"), "/tmp/project", None)
+        .expect("parent");
+    set_parent(&mut reg, &lead, "mcp", "unknown");
+    let zed = super::TransportClient {
+        host: "unknown".into(),
+        name: Some("Zed".into()),
+        version: None,
+    };
+    reg.agents
+        .iter_mut()
+        .find(|a| a.agent_id == lead)
+        .expect("parent entry")
+        .transport = Some(zed.clone());
+
+    let child = reg
+        .register_child("subagent", "web-2", "/tmp/project", &lead)
+        .expect("child");
+    assert!(child.starts_with("subagent-"), "{child}");
+    let entry = |reg: &AgentRegistry, id: &str| {
+        reg.agents
+            .iter()
+            .find(|a| a.agent_id == id)
+            .cloned()
+            .expect("entry")
+    };
+    let recorded = entry(&reg, &child);
+    assert_eq!(recorded.parent.as_deref(), Some(lead.as_str()));
+    assert_eq!(recorded.parent_client.as_ref(), Some(&zed));
+    // Attribution only: the subagent is no transport presence.
+    assert!(recorded.transport.is_none());
+
+    // A later handshake reaches the parent and its subagent alike.
+    let named = super::TransportClient {
+        host: "zed".into(),
+        name: Some("Zed".into()),
+        version: Some("0.200".into()),
+    };
+    reg.record_transport_client(&named);
+    assert_eq!(entry(&reg, &lead).transport.as_ref(), Some(&named));
+    assert_eq!(entry(&reg, &child).parent_client.as_ref(), Some(&named));
+    assert!(entry(&reg, &child).transport.is_none());
+
+    // Registering the same role again refreshes the copy and keeps the id.
+    let again = reg
+        .register_child("subagent", "web-2", "/tmp/project", &lead)
+        .expect("same child");
+    assert_eq!(again, child);
 }

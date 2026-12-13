@@ -42,7 +42,7 @@ impl RemoteReplayGuard {
     pub(super) async fn reserve(
         &self,
         authenticated_id: &str,
-        now: chrono::DateTime<chrono::Utc>,
+        now: lean_ctx_time::UtcDateTime,
     ) -> Result<Reservation, String> {
         self.reserve_with_alias(authenticated_id, None, now).await
     }
@@ -51,7 +51,7 @@ impl RemoteReplayGuard {
         &self,
         authenticated_id: &str,
         legacy_alias: Option<&str>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: lean_ctx_time::UtcDateTime,
     ) -> Result<Reservation, String> {
         self.reserve_inner(authenticated_id, legacy_alias, None, now)
             .await
@@ -62,7 +62,7 @@ impl RemoteReplayGuard {
         authenticated_id: &str,
         legacy_alias: Option<&str>,
         fingerprint: Option<&str>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: lean_ctx_time::UtcDateTime,
     ) -> Result<Reservation, String> {
         let path = self.ledger_path.clone();
         let authenticated_id = authenticated_id.to_string();
@@ -90,7 +90,7 @@ impl RemoteReplayGuard {
         scoped_origin_id: &str,
         record: &lean_ctx::core::a2a::relay::RelayRecordV1,
         fingerprint: &str,
-        now: chrono::DateTime<chrono::Utc>,
+        now: lean_ctx_time::UtcDateTime,
     ) -> Result<super::relay_replay::Reservation, super::relay_replay::StoreError> {
         self.relay
             .reserve(scoped_origin_id, record, fingerprint, now)
@@ -263,7 +263,28 @@ fn update_ledger(
     let parent = path
         .parent()
         .ok_or_else(|| "replay ledger has no parent".to_string())?;
+    // The ledger lives in `<project>/.lean-ctx/a2a/`: neither directory may be
+    // a symlink, or the lock, temp and ledger writes would land outside the
+    // project. Checked on paths before and after creating them; the files
+    // themselves are opened `O_NOFOLLOW` below. A swap of a directory for a
+    // link between the check and the open is the remaining race here.
+    let ledger_dir_below_project = || -> Result<(), String> {
+        let project = parent
+            .ends_with(".lean-ctx/a2a")
+            .then(|| parent.parent().and_then(std::path::Path::parent))
+            .flatten();
+        match project {
+            Some(project) => lean_ctx::core::pathjail_write::rebuild_below(
+                project,
+                std::path::Path::new(".lean-ctx/a2a"),
+            )
+            .map(|_| ()),
+            None => Ok(()),
+        }
+    };
+    ledger_dir_below_project()?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    ledger_dir_below_project()?;
     reject_symlink(path)?;
     let lock_path = path.with_extension("lock");
     reject_symlink(&lock_path)?;
@@ -509,7 +530,7 @@ mod tests {
         use super::super::relay_replay::Reservation as RelayReservation;
         let root = tempfile::tempdir().unwrap();
         let guard = RemoteReplayGuard::new(root.path().to_str().unwrap(), 86_730);
-        let now = chrono::Utc::now();
+        let now = lean_ctx_time::UtcDateTime::now();
         let record = super::super::relay_replay_async::test_record(now);
         let id = "a".repeat(64);
         let binding_a = "b".repeat(64);

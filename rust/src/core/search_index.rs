@@ -530,6 +530,10 @@ where
         return None;
     }
 
+    // ent2-3: files the Cloud policy keeps out of context never enter the
+    // index; a policy that cannot be trusted builds none (the search walk
+    // then refuses, fail closed).
+    let cloud = crate::core::policy::cloud_io::rules_for(root_path).ok()?;
     let walker = WalkBuilder::new(root_path)
         // #1792: same corpus rule as the BM25 walk above — see
         // `walk_filter::SKIP_HIDDEN_IN_CONTENT_WALK`.
@@ -559,6 +563,12 @@ where
             }
         }
         if !allow_secret_paths && crate::core::io_boundary::is_secret_like(path).is_some() {
+            continue;
+        }
+        if cloud
+            .as_ref()
+            .is_some_and(|cloud| cloud.refusal(path).is_some())
+        {
             continue;
         }
         // `metadata` (stat) never opens the file, so it cannot block on a
@@ -941,7 +951,15 @@ fn build_guarded(root: &str, respect_gitignore: bool, allow_secret_paths: bool) 
 
 fn spawn_build(root: String, respect_gitignore: bool, allow_secret_paths: bool) {
     std::thread::spawn(move || {
-        let _ = build_guarded(&root, respect_gitignore, allow_secret_paths);
+        // The build's project is the root it indexes: its files are the
+        // project's own, not unknown stored text (pz21 §1.4), whatever the
+        // process directory of this detached thread is.
+        crate::core::policy::runtime::REQUEST_PROJECT.sync_scope(
+            std::cell::RefCell::new(Some(std::path::PathBuf::from(&root))),
+            || {
+                let _ = build_guarded(&root, respect_gitignore, allow_secret_paths);
+            },
+        );
     });
 }
 

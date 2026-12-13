@@ -13,7 +13,6 @@ mod configuration;
 pub(crate) mod dashboard_pro;
 mod exchange;
 pub(crate) mod org_policy_verifier;
-pub mod personal_protection;
 pub(crate) mod semantic_coverage;
 pub mod semantic_detectors;
 
@@ -64,11 +63,13 @@ pub(crate) fn sign_document(
 #[path = "company_journey_tests.rs"]
 pub mod company_journey_support;
 mod semantic_worker;
-pub use configuration::{DISCLOSURE, inspect_setup};
+pub use configuration::{
+    COMPANIONS_LATER, DISCLOSURE, SetupRuntime, inspect_setup, load_companions,
+};
 mod health;
 mod install;
 mod license;
-// The Hive connector's runtime lease registers the source.
+// The Cloud connector's runtime lease registers the source.
 pub mod lease;
 mod manifest;
 mod rotation;
@@ -83,7 +84,15 @@ pub(crate) mod tests;
 use std::io::Read;
 use std::path::Path;
 
-pub use cli::run;
+pub use cli::{USAGE, error_message, human_note, plain_install, run};
+
+/// Whether this build installs from the bundled production channel (the
+/// hosted LeanCTX Cloud's catalog). Connect to another Cloud then leaves
+/// the runtime configuration untouched instead of pointing it at production.
+#[must_use]
+pub fn bundles_production_channel() -> bool {
+    bootstrap::offers_production()
+}
 use manifest::{VerifiedPackage, verify, verify_kind};
 
 // The signed archive member stays platform-neutral; only materialized files vary.
@@ -136,8 +145,24 @@ pub enum InstallError {
     Size,
     #[error("runtime input is not a regular, non-symlink file")]
     Input,
-    #[error("runtime manifest is not independently selected or compatible")]
+    /// The package manifest of one release (not the channel catalog).
+    #[error("runtime package manifest is not independently selected or compatible")]
     Manifest,
+    /// The signed channel catalog is past its window: nothing new can be
+    /// selected from it until the channel publishes a fresh one.
+    #[error("runtime channel catalog has expired; try again later or update lean-ctx")]
+    ChannelExpired,
+    /// The signed channel catalog is not one this LeanCTX accepts (schema,
+    /// channel name, window or release list).
+    #[error("runtime channel catalog does not match the channel this LeanCTX version accepts")]
+    ChannelMismatch,
+    /// The channel carries no package for this operating system and CPU.
+    #[error("Runtime for this platform is not available yet")]
+    PlatformUnavailable,
+    /// This build carries no runtime channel (a development or source
+    /// build): the runtime is not offered here, nothing was rejected.
+    #[error("Runtime is not offered by this build")]
+    NotOffered,
     #[error("runtime signature does not match the independent trust key")]
     Signature,
     #[error("runtime archive is invalid or incompatible with this host")]

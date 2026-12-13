@@ -336,7 +336,6 @@ fn runtime_preparation_accepts_context_without_routing_and_rejects_unknown_contr
     drop(command);
     prepared.close().unwrap();
     assert!(super::health::validate_capabilities(&verified).is_ok());
-    assert!(super::health::supports_protection(&verified));
     assert!(super::health::supports_code_security(&verified));
     assert!(!super::health::supports_semantic_detectors(&verified));
 
@@ -355,10 +354,11 @@ fn runtime_preparation_accepts_context_without_routing_and_rejects_unknown_contr
         )
     };
     assert!(admit(&verified, &invocation).is_ok());
-    // Ranking, memory selection and read-strategy policies are free and
-    // local: declared for installation, never invoked.
+    // Ranking, memory selection, read-strategy policies and personal rule
+    // compilation are free and local: declared for installation, never invoked.
     for (id, version) in [
         ("pro.runtime.adaptive_context", "1.0.0"),
+        ("pro.runtime.personal_protection", "1.0.0"),
         ("pro.runtime.memory_curation", "1.0.0"),
         ("pro.runtime.context_policy", "1.0.0"),
         ("pro.runtime.context_policy", "1.1.0"),
@@ -1828,4 +1828,70 @@ fn runtime_input_rejects_linked_and_dangling_leaves() {
         super::read_regular(&linked, 100),
         Err(super::InstallError::Input)
     ));
+}
+
+/// #2270: a Cockpit archive of up to `MAX_ARCHIVE` was cut off after two
+/// minutes on a link slower than about 9 Mbit/s. Only the archive gets the
+/// long bound; the manifest and its signature keep the short one.
+#[test]
+fn the_archive_download_gets_its_own_transfer_bound() {
+    use std::time::Duration;
+    let [archive, manifest, signature] = super::channel::DOWNLOAD_TRANSFER;
+    assert_eq!(archive, Duration::from_mins(30));
+    assert_eq!(manifest, Duration::from_mins(2));
+    assert_eq!(signature, Duration::from_mins(2));
+    // 128 MiB within the bound needs well under 1 Mbit/s.
+    let bits = super::manifest::MAX_ARCHIVE as u64 * 8;
+    assert!(bits / archive.as_secs() < 1_000_000);
+}
+
+/// A build without the runtime channel (development or source build) says
+/// the runtime is not offered, never a policy rejection or argument error:
+/// with no configuration, and with the production configuration an
+/// official build wrote.
+#[test]
+fn a_build_without_the_channel_reports_not_offered() {
+    let data = crate::core::data_dir::isolated_data_dir();
+    if super::bootstrap::offers_channel() {
+        return; // this test binary carries a bundled channel
+    }
+    let sync = [
+        "sync-configured".to_string(),
+        "--accept-proprietary".to_string(),
+    ];
+    let error = super::run(&sync).unwrap_err();
+    assert!(matches!(error, super::InstallError::NotOffered), "{error}");
+    assert_eq!(error.to_string(), "Runtime is not offered by this build");
+
+    let root = data.path().join("intelligence-runtime-production");
+    crate::core::config::Config::update_global(|config| {
+        let runtime = &mut config.intelligence_runtime;
+        runtime.staging = false;
+        runtime.root = root.to_string_lossy().into_owned();
+        runtime.channel_url = "https://runtime.example.invalid/channel.json".into();
+        runtime.channel_signature_url = "https://runtime.example.invalid/channel.sig".into();
+        runtime.channel_root_key_hex = "11".repeat(32);
+    })
+    .unwrap();
+    for args in [vec!["status".to_string()], sync.to_vec()] {
+        let error = super::run(&args).unwrap_err();
+        assert!(
+            matches!(error, super::InstallError::NotOffered),
+            "{args:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn stale_channel_catalog_has_its_own_error() {
+    let now = 1_800_000_000_000_u64;
+    assert!(super::catalog::fresh_for(now + 60_000, now).is_ok());
+    assert!(super::catalog::fresh_for(now + 7 * 24 * 60 * 60 * 1000, now).is_ok());
+    for expires in [now - 1, now] {
+        let error = super::catalog::fresh_for(expires, now).unwrap_err();
+        assert!(matches!(error, super::InstallError::ChannelExpired));
+        assert!(error.to_string().contains("catalog has expired"));
+    }
+    let error = super::catalog::fresh_for(now + 8 * 24 * 60 * 60 * 1000, now).unwrap_err();
+    assert!(matches!(error, super::InstallError::ChannelMismatch));
 }

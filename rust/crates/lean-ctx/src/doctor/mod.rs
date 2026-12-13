@@ -27,7 +27,9 @@ mod workspace_scope;
 
 #[allow(clippy::wildcard_imports)]
 use checks::*;
-pub(crate) use checks::{configured_host_coverage, shadow_hosts, shadow_status};
+pub(crate) use checks::{
+    configured_host_coverage, empty_session_lines, shadow_hosts, shadow_status,
+};
 #[allow(clippy::wildcard_imports)]
 use common::*;
 
@@ -38,7 +40,7 @@ pub use report::{HealthCheck, HealthLevel, HealthReport, health_report};
 ///
 /// # Errors
 /// Propagates any repair-step failure (e.g. an unwritable data directory).
-pub fn run_fix_report() -> Result<lean_ctx::core::setup_report::SetupReport, String> {
+pub fn run_fix_report() -> Result<lean_ctx_ext::core::setup_report::SetupReport, String> {
     fix::fix_report()
 }
 
@@ -109,6 +111,31 @@ fn daemon_outcome(running_pid: Option<u32>, autostart: &DaemonAutostart) -> Outc
     Outcome { ok: true, line }
 }
 
+/// Doctor's line for Cloud's background sync, which runs in the daemon: on a
+/// machine connected to Cloud the daemon must be supervised (start at login,
+/// restart after a crash), or nothing syncs until someone starts it by
+/// hand. `None` when not connected or no supervisor exists. Pure.
+fn cloud_sync_outcome(cloud_connected: bool, autostart: &DaemonAutostart) -> Option<Outcome> {
+    if !cloud_connected {
+        return None;
+    }
+    match autostart {
+        DaemonAutostart::On(_) => Some(Outcome {
+            ok: true,
+            line: format!(
+                "{BOLD}Cloud sync{RST}  {GREEN}in the background (supervised daemon){RST}"
+            ),
+        }),
+        DaemonAutostart::Off => Some(Outcome {
+            ok: false,
+            line: format!(
+                "{BOLD}Cloud sync{RST}  {YELLOW}needs a supervised daemon{RST}  {DIM}(run: lean-ctx daemon enable){RST}"
+            ),
+        }),
+        DaemonAutostart::Unsupported => None,
+    }
+}
+
 /// Accumulates doctor checks so the rendered ✓/✗ list and the summary tally can
 /// never diverge (#433): every scored check is counted exactly once via
 /// [`Scoreboard::check`]; only explicitly-optional advisories (LSP, "not
@@ -116,10 +143,12 @@ fn daemon_outcome(running_pid: Option<u32>, autostart: &DaemonAutostart) -> Outc
 /// The old hand-maintained `passed`/`effective_total` pair drifted whenever a
 /// check was added without bumping the total — routing every render through the
 /// board makes that class of bug structurally impossible.
+///
+/// The tally is never kept beside the entries: [`Scoreboard::summary`]
+/// derives it from the entries `--json` emits as `checks`, so every count a
+/// consumer reads is a count of that array.
 #[derive(Default)]
 struct Scoreboard {
-    passed: u32,
-    total: u32,
     json_mode: bool,
     entries: Vec<JsonCheck>,
 }
@@ -130,6 +159,85 @@ struct JsonCheck {
     ok: bool,
     name: String,
     scored: bool,
+    /// A scored check that failed (rendered ✗). An unscored entry that is
+    /// not ok is optional (rendered –) and never needs attention.
+    needs_attention: bool,
+    /// What the person can do about it (rc4-220), for checks that know.
+    /// Absent otherwise, so older readers see the same four fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advice: Option<Advice>,
+}
+
+impl JsonCheck {
+    fn new(ok: bool, name: String, scored: bool) -> Self {
+        Self {
+            ok,
+            name,
+            scored,
+            needs_attention: scored && !ok,
+            advice: None,
+        }
+    }
+}
+
+/// A finding as a person reads it (rc4-220): a short title, one sentence on
+/// what is wrong, and the ways to fix it, each saying what it changes.
+/// Commands sit in their own field, so a client can show them on demand.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Advice {
+    /// Stable id of the finding; a client may key its own copy on it.
+    pub id: &'static str,
+    pub title: String,
+    pub severity: Severity,
+    /// One sentence: what is wrong and why it matters.
+    pub detail: String,
+    /// The ways to fix it; more than one means "one of these".
+    pub actions: Vec<FixAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Severity {
+    /// Something does not work as set up.
+    Error,
+    /// It works, but something is out of date or at risk.
+    Warning,
+}
+
+/// One way to fix a finding.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FixAction {
+    /// What a button would say, e.g. "Turn off the proxy".
+    pub label: String,
+    /// What it changes, in one sentence.
+    pub changes: String,
+    /// The terminal commands, in order; empty when it is done in an app.
+    pub commands: Vec<String>,
+}
+
+/// The tally of a doctor run, derived from its emitted entries only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Summary {
+    /// Scored entries that are ok.
+    passed: u32,
+    /// Scored entries.
+    total: u32,
+    /// Entries flagged `needs_attention` (scored and not ok).
+    needs_attention: u32,
+    /// Unscored entries that are not ok: optional, rendered –, not counted.
+    optional: u32,
+}
+
+fn summarize(entries: &[JsonCheck]) -> Summary {
+    let count = |keep: fn(&JsonCheck) -> bool| {
+        u32::try_from(entries.iter().filter(|entry| keep(entry)).count()).unwrap_or(u32::MAX)
+    };
+    Summary {
+        passed: count(|entry| entry.scored && entry.ok),
+        total: count(|entry| entry.scored),
+        needs_attention: count(|entry| entry.needs_attention),
+        optional: count(|entry| !entry.scored && !entry.ok),
+    }
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -162,8 +270,6 @@ pub(crate) fn emit_line(line: &str) {
 impl Scoreboard {
     fn new(json_mode: bool) -> Self {
         Self {
-            passed: 0,
-            total: 0,
             json_mode,
             entries: Vec::new(),
         }
@@ -171,27 +277,32 @@ impl Scoreboard {
 
     /// A scored health check: render it and count it (pass iff `ok`).
     fn check(&mut self, outcome: &Outcome) {
-        self.total += 1;
-        if outcome.ok {
-            self.passed += 1;
-        }
-        self.entries.push(JsonCheck {
-            ok: outcome.ok,
-            name: strip_ansi(&outcome.line),
-            scored: true,
-        });
+        self.entries
+            .push(JsonCheck::new(outcome.ok, strip_ansi(&outcome.line), true));
         if !self.json_mode {
             print_check(outcome, true);
         }
     }
 
+    /// A scored check that may carry [`Advice`]: counted like
+    /// [`Scoreboard::check`]; the advice goes into `--json` and is printed
+    /// below the line in text mode.
+    fn check_advised(&mut self, outcome: &Outcome, advice: Option<Advice>) {
+        if !self.json_mode {
+            print_check(outcome, true);
+            if let Some(advice) = &advice {
+                print_advice(advice);
+            }
+        }
+        let mut entry = JsonCheck::new(outcome.ok, strip_ansi(&outcome.line), true);
+        entry.advice = advice;
+        self.entries.push(entry);
+    }
+
     /// An optional/advisory line: render it but never count it toward the score.
     fn info(&mut self, outcome: &Outcome) {
-        self.entries.push(JsonCheck {
-            ok: outcome.ok,
-            name: strip_ansi(&outcome.line),
-            scored: false,
-        });
+        self.entries
+            .push(JsonCheck::new(outcome.ok, strip_ansi(&outcome.line), false));
         if !self.json_mode {
             print_check(outcome, false);
         }
@@ -201,15 +312,91 @@ impl Scoreboard {
     /// mode, recorded as an unscored JSON entry with `--json`, so nothing but
     /// the JSON document reaches stdout (#2179).
     fn note(&mut self, outcome: &Outcome) {
-        self.entries.push(JsonCheck {
-            ok: outcome.ok,
-            name: strip_ansi(outcome.line.trim()),
-            scored: false,
-        });
+        self.entries.push(JsonCheck::new(
+            outcome.ok,
+            strip_ansi(outcome.line.trim()),
+            false,
+        ));
         if !self.json_mode {
             println!("{}", outcome.line);
         }
     }
+
+    /// The tally, counted from the entries — never kept beside them.
+    fn summary(&self) -> Summary {
+        summarize(&self.entries)
+    }
+
+    /// The `--json` document: the entries and the counts of those entries.
+    fn report_json(&self) -> serde_json::Value {
+        let summary = self.summary();
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "build": lean_ctx::core::integrity::build().to_json(),
+            "passed": summary.passed,
+            "total": summary.total,
+            "needs_attention": summary.needs_attention,
+            "optional": summary.optional,
+            "checks": self.entries,
+        })
+    }
+
+    /// The text summary lines, from the same counts as `--json`.
+    fn summary_lines(&self) -> Vec<String> {
+        let Summary {
+            passed,
+            total,
+            needs_attention,
+            optional,
+        } = self.summary();
+        let mut lines = vec![format!(
+            "  {BOLD}{WHITE}Summary:{RST}  {GREEN}{passed}{RST}{DIM}/{total}{RST} checks passed"
+        )];
+        if needs_attention > 0 {
+            lines.push(format!(
+                "  {YELLOW}{needs_attention} check(s) need attention.{RST}  Auto-repair what's fixable:  {BOLD}lean-ctx doctor --fix{RST}"
+            ));
+        } else {
+            lines.push(format!("  {GREEN}Everything looks good.{RST}"));
+        }
+        if optional > 0 {
+            lines.push(format!(
+                "  {DIM}{optional} optional item(s) marked – are not set up (not counted in score){RST}"
+            ));
+        }
+        lines
+    }
+}
+
+/// A pending request older than this is flagged in doctor's request lines.
+const STUCK_REQUEST_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Doctor's request-ledger lines (#2197), one per running server process:
+/// counters, the oldest pending request with its age and stage, and the last
+/// tool completion. Pure; advisory (never scored).
+fn request_ledger_outcomes(
+    snapshots: &[lean_ctx::core::request_ledger::RequestLedgerSnapshot],
+    now_ms: u64,
+) -> Vec<Outcome> {
+    snapshots
+        .iter()
+        .map(|snapshot| {
+            // #2279: a handler thread its request stopped waiting for still
+            // holds a blocking-pool slot; that is stuck too.
+            let stuck = snapshot
+                .oldest_pending_age(now_ms)
+                .is_some_and(|age| age >= STUCK_REQUEST_AFTER)
+                || snapshot.orphaned_handlers > 0;
+            let colour = if stuck { YELLOW } else { DIM };
+            Outcome {
+                ok: !stuck,
+                line: format!(
+                    "{BOLD}Requests{RST}  {colour}{}{RST}",
+                    snapshot.render(now_ms)
+                ),
+            }
+        })
+        .collect()
 }
 
 /// Daemon diagnostics that are not checks of their own: the systemd unit
@@ -217,8 +404,10 @@ impl Scoreboard {
 /// than printed, so the caller decides between text and JSON.
 fn daemon_diagnostic_notes() -> Vec<Outcome> {
     let mut notes = Vec::new();
+    // The unit is the default install's: an instance with a directory
+    // override or a sandbox HOME neither asks about it nor reports it.
     #[cfg(target_os = "linux")]
-    {
+    if lean_ctx::daemon_autostart::controls_user_services() {
         if let Ok(o) = std::process::Command::new("systemctl")
             .args(["--user", "is-active", "lean-ctx-daemon.service"])
             .output()
@@ -635,10 +824,13 @@ fn run_inner(json: bool) -> u32 {
     if let Some(claude_mod) = checks::claude_mod_outcome() {
         board.check(&claude_mod);
     }
+    if let Some(code_mode) = checks::claude_code_mode_outcome() {
+        board.info(&code_mode);
+    }
 
-    // 9a') Hive org policy (HIVE-RT-D5): informational, never fails doctor.
-    if let Some(hive_policy) = checks::hive_policy_outcome() {
-        board.info(&hive_policy);
+    // 9a') Cloud org policy (CLOUD-RT-D5): informational, never fails doctor.
+    if let Some(cloud_policy) = checks::cloud_policy_outcome() {
+        board.info(&cloud_policy);
     }
 
     // 9b) Output triage (#1534): the 3.9.19 filter ran invisibly while doctor
@@ -652,7 +844,12 @@ fn run_inner(json: bool) -> u32 {
 
     // Daemon status — on every platform: Windows runs the daemon too (GL
     // #545); only the autostart service is macOS/Linux-specific (#2176).
-    let daemon_autostart = if lean_ctx::daemon_autostart::is_supported() {
+    // An instance with a directory override or a sandbox HOME has no
+    // autostart service of its own: the user-wide one runs the default
+    // install's daemon, so doctor neither reports it nor advises enabling it.
+    let daemon_autostart = if lean_ctx::daemon_autostart::is_supported()
+        && lean_ctx::daemon_autostart::controls_user_services()
+    {
         if lean_ctx::daemon_autostart::is_installed() {
             DaemonAutostart::On(lean_ctx::daemon_autostart::service_file_path())
         } else {
@@ -665,6 +862,11 @@ fn run_inner(json: bool) -> u32 {
     // PID can be reused by any process (#2176 review #1).
     let daemon_pid = lean_ctx::daemon::verified_daemon().map(|daemon| daemon.pid);
     board.check(&daemon_outcome(daemon_pid, &daemon_autostart));
+    let cloud_connected = lean_ctx_cloud::CloudStore::open()
+        .is_ok_and(|store| matches!(store.instance(), Ok(Some(_))));
+    if let Some(sync) = cloud_sync_outcome(cloud_connected, &daemon_autostart) {
+        board.check(&sync);
+    }
     if let Some(unrecorded) =
         unrecorded_services_outcome(lean_ctx::daemon::unrecorded_services_warning())
     {
@@ -675,6 +877,15 @@ fn run_inner(json: bool) -> u32 {
     // through the board so `--json` keeps stdout one JSON document (#2179).
     for note in daemon_diagnostic_notes() {
         board.note(&note);
+    }
+
+    // Request ledgers of running servers (#2197): read from the files their
+    // publisher threads keep, so a saturated worker still answers here.
+    for outcome in request_ledger_outcomes(
+        &lean_ctx::core::request_ledger::published_snapshots(),
+        lean_ctx::core::request_ledger::epoch_ms(),
+    ) {
+        board.info(&outcome);
     }
 
     // Providers (advisory — presence/health varies per environment, not scored)
@@ -689,8 +900,8 @@ fn run_inner(json: bool) -> u32 {
 
     // GH #1470: Version-skew detection between CLI and agent bridges
     let skew_outcomes = version_skew_outcomes();
-    for skew_check in &skew_outcomes {
-        board.check(&skew_check);
+    for (skew_check, advice) in skew_outcomes {
+        board.check_advised(&skew_check, advice);
     }
 
     // Plan mode (advisory)
@@ -718,9 +929,15 @@ fn run_inner(json: bool) -> u32 {
     // 12) Build integrity (canary / origin check)
     let integrity = lean_ctx::core::integrity::check();
     let integrity_ok = integrity.seed_ok && integrity.origin_ok;
-    let integrity_line = if integrity_ok {
+    let integrity_line = if integrity_ok && integrity.build.is_official() {
         format!(
             "{BOLD}Build origin{RST}  {GREEN}official{RST}  {DIM}{}{RST}",
+            integrity.repo
+        )
+    } else if integrity_ok {
+        format!(
+            "{BOLD}Build origin{RST}  {YELLOW}{}{RST}  {DIM}not a release build, {}{RST}",
+            integrity.build.label(),
             integrity.repo
         )
     } else {
@@ -738,16 +955,24 @@ fn run_inner(json: bool) -> u32 {
     let cache_safety = cache_safety_outcome();
     board.check(&cache_safety);
 
-    // 14) Claude Code instruction truncation guard
+    // 14) Claude Code instruction truncation guard. Scored only when the
+    // client's own config carries lean-ctx: an installed client that is
+    // attached per session (`--mcp-config`) has no global instructions to miss.
     let claude_truncation = claude_truncation_outcome();
     if let Some(ref ct) = claude_truncation {
-        board.check(ct);
+        record_client_item(&mut board, ct, "Claude Code", &user_scope_mcp_locations);
     }
 
     // 14a) CodeBuddy instruction truncation guard
     let codebuddy_truncation = codebuddy_truncation_outcome();
     if let Some(ref cbt) = codebuddy_truncation {
-        board.check(cbt);
+        record_client_item(&mut board, cbt, "CodeBuddy", &user_scope_mcp_locations);
+    }
+
+    // 14a2) Clients that connect but never call LeanCTX (local ledger, no
+    // telemetry): one advisory line each, only while the streak lasts.
+    for check in empty_session_outcomes() {
+        board.info(&check);
     }
 
     // 14b) Installed addons: what the registry actually holds, which is not
@@ -818,9 +1043,8 @@ fn run_inner(json: bool) -> u32 {
     }
 
     // 21) Claude Pro/Max subscription routed through the proxy without an API key
-    let subscription_conflict = proxy_subscription_conflict_outcome();
-    if let Some(ref check) = subscription_conflict {
-        board.check(check);
+    if let Some((check, advice)) = proxy_subscription_conflict_outcome() {
+        board.check_advised(&check, Some(advice));
     }
 
     // 21a) Removed automatic model routing: a leftover tier table routes nothing.
@@ -930,37 +1154,26 @@ fn run_inner(json: bool) -> u32 {
             "  {BOLD}Session cache{RST}  {WHITE}{} sessions{RST}  {DIM}{}/{} reads cached ({hit_ratio:.0}% hit) · prove: lean-ctx verify-cache{RST}",
             cep.sessions, cep.total_cache_hits, cep.total_cache_reads
         );
+        println!(
+            "  {BOLD}Usage{RST}  {WHITE}{}{RST}",
+            lean_ctx::core::stats::display_calls_saved_line()
+        );
     }
 
-    // The board counted exactly what it rendered — the displayed ✓/✗ list and
-    // this tally can no longer drift apart (#433).
-    let passed = board.passed;
-    let total = board.total;
-    let needs_attention = total.saturating_sub(passed);
+    // The tally is counted from the entries the board rendered and emits —
+    // the displayed ✓/✗ list, `checks` and the counts cannot drift apart
+    // (#433).
+    let needs_attention = board.summary().needs_attention;
 
     if json {
-        let output = serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "passed": passed,
-            "total": total,
-            "needs_attention": needs_attention,
-            "checks": board.entries,
-        });
         println!(
             "{}",
-            serde_json::to_string_pretty(&output).unwrap_or_default()
+            serde_json::to_string_pretty(&board.report_json()).unwrap_or_default()
         );
     } else {
         println!();
-        println!(
-            "  {BOLD}{WHITE}Summary:{RST}  {GREEN}{passed}{RST}{DIM}/{total}{RST} checks passed"
-        );
-        if needs_attention > 0 {
-            println!(
-                "  {YELLOW}{needs_attention} check(s) need attention.{RST}  Auto-repair what's fixable:  {BOLD}lean-ctx doctor --fix{RST}"
-            );
-        } else {
-            println!("  {GREEN}Everything looks good.{RST}");
+        for line in board.summary_lines() {
+            println!("{line}");
         }
         println!("  {DIM}LSP servers are optional enhancements (not counted in score){RST}");
         println!("  {DIM}{}{RST}", lean_ctx::core::integrity::origin_line());
@@ -1105,10 +1318,386 @@ fn config_migration_pause_outcome(config: &std::path::Path) -> Option<Outcome> {
     })
 }
 
+/// A per-client item counts toward the score only for a client whose MCP
+/// config names lean-ctx; for any other installed client it is advice.
+fn record_client_item(
+    board: &mut Scoreboard,
+    outcome: &Outcome,
+    client: &str,
+    configured: &std::collections::BTreeSet<&'static str>,
+) {
+    if configured.contains(client) {
+        board.check(outcome);
+    } else {
+        board.info(outcome);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_active_shell_impl;
-    use super::{DaemonAutostart, daemon_outcome, unrecorded_services_outcome};
+    use super::{DaemonAutostart, cloud_sync_outcome, daemon_outcome, unrecorded_services_outcome};
+    use super::{request_ledger_outcomes, strip_ansi};
+
+    /// `doctor --json` once reported passed/total/needs_attention that no
+    /// count of its own `checks` array reproduced (79/82/3 next to 101
+    /// entries, 4 of them not ok). Every count is now a count of the emitted
+    /// entries, an entry says itself whether it needs attention, and the
+    /// text summary uses the same counts.
+    #[test]
+    fn doctor_summary_counts_are_counts_of_the_emitted_checks() {
+        use super::{Outcome, Scoreboard};
+        let outcome = |ok: bool, line: &str| Outcome {
+            ok,
+            line: line.to_owned(),
+        };
+        let mut board = Scoreboard::new(true);
+        board.check(&outcome(true, "Version ok"));
+        board.check(&outcome(false, "Capacity [gateway receipts] CRIT"));
+        board.check(&outcome(false, "Claude auth"));
+        board.info(&outcome(false, "Plan mode  VS Code  not configured"));
+        board.info(&outcome(true, "LSP rust-analyzer"));
+        board.note(&outcome(true, "  daemon note  "));
+
+        let document = board.report_json();
+        let checks = document["checks"].as_array().expect("checks array");
+        let count = |keep: &dyn Fn(&serde_json::Value) -> bool| {
+            checks.iter().filter(|entry| keep(entry)).count() as u64
+        };
+        let flag = |entry: &serde_json::Value, key: &str| entry[key].as_bool().expect(key);
+        let scored = count(&|e| flag(e, "scored"));
+        let passed = count(&|e| flag(e, "scored") && flag(e, "ok"));
+        let attention = count(&|e| flag(e, "needs_attention"));
+        let optional = count(&|e| !flag(e, "scored") && !flag(e, "ok"));
+
+        assert_eq!(document["total"], scored, "{document}");
+        assert_eq!(document["passed"], passed, "{document}");
+        assert_eq!(document["needs_attention"], attention, "{document}");
+        assert_eq!(document["optional"], optional, "{document}");
+        assert_eq!((scored, passed, attention, optional), (3, 1, 2, 1));
+        // Every entry that is not ok is accounted for exactly once.
+        assert_eq!(count(&|e| !flag(e, "ok")), attention + optional);
+        for entry in checks {
+            assert_eq!(
+                flag(entry, "needs_attention"),
+                flag(entry, "scored") && !flag(entry, "ok"),
+                "{entry}"
+            );
+        }
+
+        let text = board.summary_lines().join("\n");
+        let plain = strip_ansi(&text);
+        assert!(plain.contains("1/3 checks passed"), "{plain}");
+        assert!(plain.contains("2 check(s) need attention"), "{plain}");
+        assert!(plain.contains("1 optional item(s)"), "{plain}");
+    }
+
+    /// rc4-220: the app showed the Claude auth and bridge version findings as
+    /// raw terminal text. `--json` now carries each as title, severity, one
+    /// sentence and named fixes with their commands in a field of their own;
+    /// entries without advice keep exactly the four old fields.
+    #[test]
+    fn doctor_json_carries_advice_for_the_claude_auth_and_bridge_findings() {
+        use super::checks::{Bridge, bridge_version_outcome, subscription_conflict};
+        use super::{Outcome, Scoreboard};
+        let mut board = Scoreboard::new(true);
+        board.check(&Outcome {
+            ok: true,
+            line: "Version ok".to_owned(),
+        });
+        let (auth, auth_advice) = subscription_conflict();
+        board.check_advised(&auth, Some(auth_advice));
+        let (pi, pi_advice) = bridge_version_outcome(Bridge::Pi, "3.11.2", "3.12.7");
+        board.check_advised(&pi, pi_advice);
+        // the current Cursor extension (packages/vscode-lean-ctx 0.4.0) is in step
+        let (cursor, cursor_advice) = bridge_version_outcome(Bridge::Cursor, "0.4.0", "3.12.7");
+        assert!(cursor.ok && cursor_advice.is_none());
+        board.check_advised(&cursor, cursor_advice);
+        let (pi_now, pi_now_advice) = bridge_version_outcome(Bridge::Pi, "3.12.7", "3.12.7");
+        assert!(pi_now.ok && pi_now_advice.is_none());
+
+        let document = board.report_json();
+        let checks = document["checks"].as_array().expect("checks array");
+        assert_eq!(document["needs_attention"], 2, "{document}");
+        for plain in [&checks[0], &checks[3]] {
+            let keys: Vec<&str> = plain
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys.len(), 4, "{plain}");
+            assert!(plain.get("advice").is_none(), "{plain}");
+        }
+
+        let auth = &checks[1]["advice"];
+        assert_eq!(auth["id"], "claude_subscription_via_proxy");
+        assert_eq!(auth["title"], "Claude subscription goes through the proxy");
+        assert_eq!(auth["severity"], "error");
+        assert!(auth["detail"].as_str().unwrap().ends_with('.'), "{auth}");
+        let actions = auth["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2, "{auth}");
+        assert_eq!(actions[0]["label"], "Turn off the proxy");
+        assert_eq!(actions[0]["commands"][0], "lean-ctx proxy disable");
+        assert!(
+            actions[0]["changes"].as_str().unwrap().contains("Codex"),
+            "proxy disable turns it off for every client: {auth}"
+        );
+        // only runnable commands: the key step is in words, not a placeholder export
+        assert_eq!(
+            actions[1]["commands"].as_array().unwrap().len(),
+            1,
+            "{auth}"
+        );
+        assert_eq!(actions[1]["commands"][0], "lean-ctx proxy enable");
+        assert!(
+            actions[1]["changes"]
+                .as_str()
+                .unwrap()
+                .contains("ANTHROPIC_API_KEY"),
+            "{auth}"
+        );
+        // The check line is the title, not the old multi-line terminal block.
+        let name = checks[1]["name"].as_str().unwrap();
+        assert_eq!(
+            name,
+            "Claude auth  Claude subscription goes through the proxy"
+        );
+
+        let pi = &checks[2]["advice"];
+        assert_eq!(pi["id"], "bridge_version_pi");
+        assert_eq!(pi["severity"], "warning");
+        let detail = pi["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("3.11.2") && detail.contains("3.12.7"),
+            "{pi}"
+        );
+        assert_eq!(pi["actions"][0]["label"], "Update pi-lean-ctx");
+        assert_eq!(
+            pi["actions"][0]["commands"][0],
+            "pi install npm:pi-lean-ctx@latest"
+        );
+        for entry in checks {
+            if let Some(advice) = entry.get("advice") {
+                for action in advice["actions"].as_array().unwrap() {
+                    assert!(
+                        action["changes"].as_str().unwrap().ends_with('.'),
+                        "{action}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// rc4-220, text mode: the advice is printed below its check line as a
+    /// sentence and the fixes, each with what it changes, commands indented.
+    #[test]
+    fn doctor_text_prints_advice_as_sentence_fixes_and_commands() {
+        use super::checks::subscription_conflict;
+        use super::common::advice_lines;
+        let (_, advice) = subscription_conflict();
+        let plain: Vec<String> = advice_lines(&advice)
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect();
+        assert!(
+            plain[0]
+                .trim()
+                .starts_with("Claude Code sends its requests"),
+            "{plain:?}"
+        );
+        assert_eq!(plain[1].trim(), "Fix it one of these ways:");
+        assert!(
+            plain[2]
+                .trim()
+                .starts_with("Turn off the proxy  The proxy goes off for every client"),
+            "{plain:?}"
+        );
+        assert_eq!(plain[3].trim(), "$ lean-ctx proxy disable");
+        assert!(
+            plain.iter().any(|l| l.trim() == "$ lean-ctx proxy enable"),
+            "{plain:?}"
+        );
+    }
+
+    /// rc4-220, text mode: a single fix has no "one of these ways" line, and a
+    /// fix without commands prints no `$` line.
+    #[test]
+    fn doctor_text_prints_a_single_fix_and_a_fix_without_commands() {
+        use super::checks::{Bridge, bridge_version_outcome};
+        use super::common::advice_lines;
+        use super::{Advice, FixAction, Severity};
+        let (_, advice) = bridge_version_outcome(Bridge::Pi, "3.11.2", "3.12.7");
+        let plain: Vec<String> = advice_lines(&advice.expect("pi is out of step"))
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect();
+        assert_eq!(plain.len(), 3, "{plain:?}");
+        assert!(
+            plain.iter().all(|l| !l.contains("one of these ways")),
+            "{plain:?}"
+        );
+        assert!(
+            plain[1].trim().starts_with("Update pi-lean-ctx  "),
+            "{plain:?}"
+        );
+        assert_eq!(plain[2].trim(), "$ pi install npm:pi-lean-ctx@latest");
+
+        let words_only = Advice {
+            id: "words_only",
+            title: "A step without commands".to_string(),
+            severity: Severity::Warning,
+            detail: "Only words.".to_string(),
+            actions: vec![FixAction {
+                label: "Do it by hand".to_string(),
+                changes: "Nothing to type.".to_string(),
+                commands: Vec::new(),
+            }],
+        };
+        let plain: Vec<String> = advice_lines(&words_only)
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect();
+        assert_eq!(plain.len(), 2, "{plain:?}");
+        assert!(
+            plain.iter().all(|l| !l.trim().starts_with('$')),
+            "{plain:?}"
+        );
+    }
+
+    /// rc3-32: Claude Code installed but attached per session (no lean-ctx
+    /// entry in its config) made `doctor` 39/40 after a clean onboard.
+    #[test]
+    fn client_instructions_count_only_for_a_client_configured_with_lean_ctx() {
+        use super::{Outcome, Scoreboard, record_client_item};
+        let missing = Outcome {
+            ok: false,
+            line: "Claude Code instructions  no CLAUDE.md block".to_owned(),
+        };
+        let scored = |configured: &[&'static str]| {
+            let mut board = Scoreboard::new(true);
+            record_client_item(
+                &mut board,
+                &missing,
+                "Claude Code",
+                &configured.iter().copied().collect(),
+            );
+            board.report_json()["checks"][0]["scored"].clone()
+        };
+        assert_eq!(scored(&[]), serde_json::json!(false));
+        assert_eq!(scored(&["Cursor"]), serde_json::json!(false));
+        assert_eq!(scored(&["Claude Code"]), serde_json::json!(true));
+    }
+    #[test]
+    fn cloud_sync_needs_a_supervised_daemon_when_connected() {
+        assert!(cloud_sync_outcome(false, &DaemonAutostart::Off).is_none());
+        assert!(cloud_sync_outcome(true, &DaemonAutostart::Unsupported).is_none());
+        let off = cloud_sync_outcome(true, &DaemonAutostart::Off).unwrap();
+        assert!(!off.ok);
+        assert!(off.line.contains("lean-ctx daemon enable"), "{}", off.line);
+        assert!(
+            cloud_sync_outcome(true, &DaemonAutostart::On(None))
+                .unwrap()
+                .ok
+        );
+    }
+
+    /// #2197: doctor names each running server's counters, its oldest
+    /// pending request with age and stage, and its last tool completion, and
+    /// flags a request pending past the stuck threshold.
+    #[test]
+    fn request_ledger_lines_show_counters_oldest_pending_and_last_completion() {
+        use lean_ctx::core::request_ledger::{
+            CompletionRecord, Outcome as RequestOutcome, PendingRequest, RequestLedgerSnapshot,
+            Stage,
+        };
+        let now = 1_000_000_000;
+        let snapshot = RequestLedgerSnapshot {
+            pid: 4242,
+            kind: "http".into(),
+            generation: "gen".into(),
+            started_at_ms: now - 600_000,
+            snapshot_at_ms: now - 1_000,
+            admitted: 40,
+            completed: 36,
+            errored: 1,
+            refused: 2,
+            abandoned: 1,
+            pending: 2,
+            untracked_pending: 0,
+            oldest_pending: Some(PendingRequest {
+                method: "tools/call:ctx_read".into(),
+                stage: Stage::Handler,
+                admitted_at_ms: now - 74_000,
+                age_ms: None,
+            }),
+            last_tool_completion: Some(CompletionRecord {
+                method: "tools/call:ctx_search".into(),
+                outcome: RequestOutcome::Completed,
+                finished_at_ms: now - 3_000,
+                duration_ms: 12,
+                age_ms: None,
+            }),
+            last_initialize: None,
+            current_phase: None,
+            observations: lean_ctx::core::events::DetachedObservationStats::default(),
+            orphaned_handlers: 0,
+            oldest_orphaned_handler: None,
+        };
+        let lines = request_ledger_outcomes(std::slice::from_ref(&snapshot), now);
+        assert_eq!(lines.len(), 1);
+        let line = strip_ansi(&lines[0].line);
+        assert!(!lines[0].ok, "a 74 s pending request is flagged: {line}");
+        assert!(line.contains("pid 4242 (http), up 10m"), "{line}");
+        assert!(
+            line.contains(
+                "admitted 40 · completed 36 · errored 1 · refused 2 · abandoned 1 · pending 2"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("oldest pending tools/call:ctx_read 74s in handler"),
+            "{line}"
+        );
+        assert!(
+            line.contains("last tool completion 3s ago (completed, 12ms)"),
+            "{line}"
+        );
+        assert!(line.contains("last initialize none yet"), "{line}");
+
+        let idle = RequestLedgerSnapshot {
+            pending: 0,
+            oldest_pending: None,
+            ..snapshot
+        };
+        let lines = request_ledger_outcomes(std::slice::from_ref(&idle), now);
+        assert!(lines[0].ok);
+        let line = strip_ansi(&lines[0].line);
+        assert!(line.contains("oldest pending none"), "{line}");
+        assert!(
+            !line.contains("orphaned"),
+            "no orphan suffix when none: {line}"
+        );
+
+        // #2279: an idle server with a handler thread nobody waits for any
+        // more is flagged, with the count and the oldest one's age.
+        let orphaned = RequestLedgerSnapshot {
+            orphaned_handlers: 2,
+            oldest_orphaned_handler: Some(lean_ctx::core::request_ledger::OrphanedHandler {
+                method: "tools/call:ctx_search".into(),
+                started_at_ms: now - 300_000,
+                orphaned_at_ms: now - 180_000,
+            }),
+            ..idle
+        };
+        let lines = request_ledger_outcomes(&[orphaned], now);
+        let line = strip_ansi(&lines[0].line);
+        assert!(!lines[0].ok, "an orphaned handler is flagged: {line}");
+        assert!(
+            line.contains("orphaned handlers 2 (oldest tools/call:ctx_search 3m since abandoned)"),
+            "{line}"
+        );
+    }
 
     /// Owner decision 02.11.: services this instance did not record are
     /// listed with PID and the exact stop command; nothing when none run.

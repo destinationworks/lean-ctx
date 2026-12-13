@@ -182,6 +182,10 @@ pub(in crate::cli::dispatch) fn cmd_graph(rest: &[String]) {
                 )
             );
         }
+        "landing" => println!(
+            "{}",
+            tools::ctx_graph_landing::cli(&rest[1..], &resolve_graph_root(None), fmt)
+        ),
         // Team graph — Context-as-Code (GL#451): a committable, diffable,
         // mergeable snapshot of the property graph.
         "snapshot" | "import" | "check" => cmd_graph_snapshot(sub, &rest[1..]),
@@ -197,6 +201,7 @@ pub(in crate::cli::dispatch) fn cmd_graph(rest: &[String]) {
                  lean-ctx graph path <from> <to> [--json]\n  \
                  lean-ctx graph explain <file> [--json]\n  \
                  lean-ctx graph diff [since-ref] [--json]\n  \
+                 lean-ctx graph landing <base> [head] [--other <ref>] [--depth <n>] [--json]\n  \
                  lean-ctx graph status\n  \
                  lean-ctx graph export-html --out <path> [--root <path>] [--max-nodes <n>]\n  \
                  lean-ctx graph snapshot [--out <path>]      (export committable team snapshot)\n  \
@@ -246,10 +251,23 @@ fn cmd_graph_snapshot(sub: &str, args: &[String]) {
                     std::process::exit(1);
                 }
             };
-            if let Some(parent) = out_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(e) = lean_ctx::config_io::write_atomic_with_backup(&out_path, &content) {
+            let written = if out_path == default_snapshot_path(&root) {
+                // The default lives in the repo's `.lean-ctx/`: no symlinked
+                // component below the project root may redirect it.
+                lean_ctx::core::pathjail_write::write_below(
+                    std::path::Path::new(&root),
+                    std::path::Path::new(".lean-ctx/graph.snapshot"),
+                    content.as_bytes(),
+                    0o644,
+                )
+                .map(|_| ())
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                lean_ctx::config_io::write_atomic_with_backup(&out_path, &content)
+            };
+            if let Err(e) = written {
                 eprintln!("snapshot write failed: {e}");
                 std::process::exit(1);
             }
