@@ -1165,7 +1165,9 @@ def validate_notice_generation(
         errors.append("THIRD_PARTY_NOTICES: generator --check unavailable")
         return
     if result.returncode != 0:
-        errors.append("THIRD_PARTY_NOTICES: generator --check failed")
+        detail = (result.stderr or result.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+        reason = detail[-1][:300] if detail else "no output"
+        errors.append(f"THIRD_PARTY_NOTICES: generator --check failed: {reason}")
 
 
 def validate_notice(root: Path | AuditTree, strict: bool, warnings: list[str], errors: list[str]) -> str | None:
